@@ -1,0 +1,559 @@
+import { useEffect, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
+import Velaris from '@/components/ui/velaris';
+import { AnalyticsView } from './components/AnalyticsView';
+import { CustomizeView } from './components/CustomizeView';
+import { LinkActionModal } from './components/LinkActionModal';
+import { OwnerAuthModal } from './components/OwnerAuthModal';
+import { PasswordGate } from './components/PasswordGate';
+import { PortfolioView } from './components/PortfolioView';
+import { ShareQrView } from './components/ShareQrView';
+import { TopBar } from './components/TopBar';
+import { SEED_PORTFOLIO_STATE } from './data/seedPortfolio';
+import { getVelarisPalette, PORTFOLIO_THEMES } from './data/themes';
+import {
+  DeviceViewport,
+  OwnerSessionStatus,
+  PortfolioLink,
+  PortfolioState,
+  PublicPortfolioPayload,
+  SocialAccount,
+  ThemeId,
+  WorkspaceTab,
+  type YoutubeSyncConfig,
+} from './types/portfolio';
+import {
+  detectDeviceCategory,
+  recordLinkClick,
+  recordPageView,
+  recordSocialClick,
+} from './utils/analytics';
+import { buildShareUrl } from './utils/domain';
+import { syncDocumentSeo } from './utils/seo';
+
+function hydratePublicState(payload: PublicPortfolioPayload): PortfolioState {
+  return {
+    ...SEED_PORTFOLIO_STATE,
+    ...payload,
+    links: payload.links.map((l) => ({ ...l, clicks: 0 })),
+    socials: payload.socials.map((s) => ({ ...s, clicks: 0 })),
+    analytics: {
+      totalViews: 0,
+      qrScans: 0,
+      deviceBreakdown: {
+        [DeviceViewport.Mobile]: 0,
+        [DeviceViewport.Foldable]: 0,
+        [DeviceViewport.Tablet]: 0,
+        [DeviceViewport.Laptop]: 0,
+      },
+      referrers: {},
+      dailyHistory: [],
+      subscribers: [],
+    },
+    youtubeSync: payload.youtubeSync ?? SEED_PORTFOLIO_STATE.youtubeSync,
+    publicSocialStats: payload.publicSocialStats ?? [],
+  };
+}
+
+export default function App() {
+  const [state, setState] = useState<PortfolioState>(() =>
+    hydratePublicState({
+      version: SEED_PORTFOLIO_STATE.version,
+      theme: SEED_PORTFOLIO_STATE.theme,
+      darkMode: SEED_PORTFOLIO_STATE.darkMode,
+      profile: SEED_PORTFOLIO_STATE.profile,
+      links: SEED_PORTFOLIO_STATE.links.map(({ clicks: _c, ...rest }) => rest),
+      socials: SEED_PORTFOLIO_STATE.socials.map(({ clicks: _c, ...rest }) => rest),
+      customDomain: SEED_PORTFOLIO_STATE.customDomain,
+      security: SEED_PORTFOLIO_STATE.security,
+      seo: SEED_PORTFOLIO_STATE.seo,
+      youtubeSync: SEED_PORTFOLIO_STATE.youtubeSync,
+    }),
+  );
+
+  // Owner session token lives strictly in React memory (never localStorage)
+  const [ownerToken, setOwnerToken] = useState<string>('');
+  const [ownerSession, setOwnerSession] = useState<OwnerSessionStatus>({
+    authenticated: false,
+    claimed: false,
+    envConfigured: false,
+  });
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(WorkspaceTab.Portfolio);
+  const [selectedLink, setSelectedLink] = useState<PortfolioLink | null>(null);
+  const [unlockedLinkIds, setUnlockedLinkIds] = useState<string[]>([]);
+  const [sessionUnlocked, setSessionUnlocked] = useState(false);
+  const [manualLockPreview, setManualLockPreview] = useState(false);
+
+  const viewRecordedRef = useRef(false);
+
+  // Sync Tailwind v4 .dark class on <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    if (state.darkMode) {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+  }, [state.darkMode]);
+
+  // Sync live SEO tags
+  useEffect(() => {
+    syncDocumentSeo(state);
+  }, [state]);
+
+  // Load public portfolio & owner session status from backend
+  useEffect(() => {
+    let active = true;
+    async function bootstrap() {
+      try {
+        const [pubRes, sessRes] = await Promise.all([
+          fetch('/api/portfolio'),
+          fetch('/api/owner/session'),
+        ]);
+        if (pubRes.ok && active) {
+          const pubData = (await pubRes.json()) as PublicPortfolioPayload;
+          setState(hydratePublicState(pubData));
+        }
+        if (sessRes.ok && active) {
+          const sessData = (await sessRes.json()) as OwnerSessionStatus;
+          setOwnerSession(sessData);
+        }
+      } catch {
+        // Keep hydrated fallback if server briefly restarting
+      }
+    }
+    void bootstrap();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Record visitor page view once per session
+  useEffect(() => {
+    if (viewRecordedRef.current) return;
+    viewRecordedRef.current = true;
+
+    const params = new URLSearchParams(window.location.search);
+    const isQr = params.get('src') === 'qr';
+    const device = detectDeviceCategory(window.innerWidth);
+
+    void fetch('/api/analytics/event', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'view',
+        device,
+        source: isQr ? 'qr' : 'direct',
+      }),
+    }).catch(() => {});
+  }, []);
+
+  const isOwner = Boolean(ownerToken);
+
+  // Fetch full private analytics + state when owner logs in
+  async function handleOwnerAuthenticated(token: string) {
+    setOwnerToken(token);
+    setOwnerSession((prev) => ({
+      ...prev,
+      authenticated: true,
+      claimed: true,
+    }));
+
+    try {
+      const res = await fetch('/api/owner/portfolio', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const fullState = (await res.json()) as PortfolioState;
+        setState(fullState);
+      }
+    } catch {
+      // Ignore transient network errors
+    }
+  }
+
+  function handleLockOwner() {
+    setOwnerToken('');
+    setOwnerSession((prev) => ({ ...prev, authenticated: false }));
+    if (
+      activeTab === WorkspaceTab.Analytics ||
+      activeTab === WorkspaceTab.Customize
+    ) {
+      setActiveTab(WorkspaceTab.Portfolio);
+    }
+    // Strip private analytics from client memory immediately
+    setState((prev) =>
+      hydratePublicState({
+        version: prev.version,
+        theme: prev.theme,
+        darkMode: prev.darkMode,
+        profile: prev.profile,
+        links: prev.links.map(({ clicks: _c, ...rest }) => rest),
+        socials: prev.socials.map(({ clicks: _c, ...rest }) => rest),
+        customDomain: prev.customDomain,
+        security: prev.security,
+        seo: prev.seo,
+        youtubeSync: prev.youtubeSync,
+        publicSocialStats:
+          prev.publicSocialStats?.length
+            ? prev.publicSocialStats
+            : prev.insightsConfig?.liveSocialMetrics?.platforms ?? [],
+      }),
+    );
+  }
+
+  function updatePortfolioAndPersist(
+    updater: (prev: PortfolioState) => PortfolioState,
+  ) {
+    setState((prev) => {
+      const next = updater(prev);
+      if (ownerToken) {
+        void fetch('/api/owner/portfolio', {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${ownerToken}`,
+          },
+          body: JSON.stringify(next),
+        }).catch(() => {});
+      }
+      return next;
+    });
+  }
+
+  const activeTheme =
+    PORTFOLIO_THEMES[state.theme] ?? PORTFOLIO_THEMES[ThemeId.Botanical];
+  const palette = state.darkMode ? activeTheme.dark : activeTheme.light;
+  const velarisPalette = getVelarisPalette(activeTheme.id, state.darkMode);
+
+  const isGateBlocking =
+    manualLockPreview || (state.security.fullSiteLocked && !sessionUnlocked);
+
+  if (isGateBlocking) {
+    return (
+      <PasswordGate
+        ownerName={state.profile.name}
+        passcodeHash={state.security.passcodeHash}
+        hint={state.security.hint}
+        isDefaultDemoCode={state.security.isDefaultDemoCode}
+        onUnlock={() => {
+          setSessionUnlocked(true);
+          setManualLockPreview(false);
+        }}
+        theme={activeTheme}
+        darkMode={state.darkMode}
+      />
+    );
+  }
+
+  function handleSelectTab(tab: WorkspaceTab) {
+    if (
+      !isOwner &&
+      (tab === WorkspaceTab.Analytics || tab === WorkspaceTab.Customize)
+    ) {
+      setAuthModalOpen(true);
+      return;
+    }
+    setActiveTab(tab);
+  }
+
+  function handleOpenLink(link: PortfolioLink) {
+    if (!link.isProtected || unlockedLinkIds.includes(link.id)) {
+      void fetch('/api/analytics/event', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'link_click', linkId: link.id }),
+      }).catch(() => {});
+      if (isOwner) {
+        setState((prev) => recordLinkClick(prev, link.id));
+      }
+    }
+    setSelectedLink(link);
+  }
+
+  function handleUnlockLink(linkId: string) {
+    setUnlockedLinkIds((prev) => (prev.includes(linkId) ? prev : [...prev, linkId]));
+    void fetch('/api/analytics/event', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'link_click', linkId }),
+    }).catch(() => {});
+    if (isOwner) {
+      setState((prev) => recordLinkClick(prev, linkId));
+    }
+  }
+
+  function handleSocialClick(social: SocialAccount) {
+    void fetch('/api/analytics/event', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'social_click', socialId: social.id }),
+    }).catch(() => {});
+    if (isOwner) {
+      setState((prev) => recordSocialClick(prev, social.id));
+    }
+  }
+
+  async function handleSubscribeEmail(
+    email: string,
+  ): Promise<{ ok: boolean; message: string }> {
+    try {
+      const res = await fetch('/api/subscribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email }),
+      });
+      const data = (await res.json()) as { ok?: boolean; message?: string; error?: string };
+      if (!res.ok) {
+        return { ok: false, message: data.error || 'Could not subscribe.' };
+      }
+      if (isOwner) {
+        const ownerRes = await fetch('/api/owner/portfolio', {
+          headers: { Authorization: `Bearer ${ownerToken}` },
+        });
+        if (ownerRes.ok) {
+          setState((await ownerRes.json()) as PortfolioState);
+        }
+      }
+      return {
+        ok: true,
+        message: data.message || 'Added to the Coco the Birb flock list.',
+      };
+    } catch {
+      return { ok: false, message: 'Network error. Please try again.' };
+    }
+  }
+
+  async function handleRefreshYoutube(): Promise<{ ok: boolean; message: string }> {
+    try {
+      const headers: Record<string, string> = {};
+      if (ownerToken) {
+        headers.Authorization = `Bearer ${ownerToken}`;
+      }
+      const res = await fetch('/api/youtube/refresh', {
+        method: 'POST',
+        headers,
+      });
+      if (!res.ok) {
+        return { ok: false, message: 'Could not refresh @Coco_the_birb feed.' };
+      }
+      const data = (await res.json()) as {
+        links: Array<Omit<PortfolioLink, 'clicks'> & { clicks?: number }>;
+        youtubeSync?: YoutubeSyncConfig;
+        shortsCount?: number;
+        hasVideo?: boolean;
+      };
+
+      setState((prev) => ({
+        ...prev,
+        links: data.links.map((l) => ({ ...l, clicks: l.clicks ?? 0 })),
+        youtubeSync: data.youtubeSync ?? prev.youtubeSync,
+      }));
+
+      const shortsNum = data.shortsCount ?? 4;
+      const vidPart = data.hasVideo ? ' & 1 weekly video' : '';
+      return {
+        ok: true,
+        message: `Synced ${shortsNum} recent Shorts${vidPart} from @Coco_the_birb.`,
+      };
+    } catch {
+      return { ok: false, message: 'Could not reach YouTube feed right now.' };
+    }
+  }
+
+  const liveSelectedLink = selectedLink
+    ? state.links.find((l) => l.id === selectedLink.id) ?? selectedLink
+    : null;
+
+  return (
+    <div
+      data-theme={activeTheme.id}
+      data-mode={state.darkMode ? 'dark' : 'light'}
+      className={`relative min-h-screen transition-colors duration-200 ${palette.canvas} ${palette.textPrimary}`}
+    >
+      <Velaris
+        bg={velarisPalette.bg}
+        colors={velarisPalette.colors}
+        speed={velarisPalette.speed}
+        grain={velarisPalette.grain}
+        height="100vh"
+        className={`!fixed inset-0 z-0 pointer-events-none transition-opacity duration-300 ${velarisPalette.opacityClass}`}
+      />
+      <div className="relative z-10 flex min-h-screen flex-col">
+        <TopBar
+          brandName={state.profile.name}
+          activeTab={activeTab}
+          isOwner={isOwner}
+          onSelectTab={handleSelectTab}
+          onOpenOwnerAuth={() => setAuthModalOpen(true)}
+          onLockOwner={handleLockOwner}
+          theme={activeTheme}
+          darkMode={state.darkMode}
+        />
+
+      <main className="flex-1">
+        <AnimatePresence mode="wait">
+          <motion.div
+            key={`${activeTab}-${state.theme}-${isOwner ? 'owner' : 'visitor'}`}
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -4 }}
+            transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+          >
+            {activeTab === WorkspaceTab.Portfolio && (
+              <PortfolioView
+                state={state}
+                theme={activeTheme}
+                isOwner={isOwner}
+                unlockedLinkIds={unlockedLinkIds}
+                onSelectTheme={(themeId) =>
+                  updatePortfolioAndPersist((prev) => ({ ...prev, theme: themeId }))
+                }
+                onToggleDarkMode={() =>
+                  updatePortfolioAndPersist((prev) => ({
+                    ...prev,
+                    darkMode: !prev.darkMode,
+                  }))
+                }
+                onOpenLink={handleOpenLink}
+                onSocialClick={handleSocialClick}
+                onOpenQrView={() => setActiveTab(WorkspaceTab.Share)}
+                onSubscribeEmail={handleSubscribeEmail}
+                onRefreshYoutube={handleRefreshYoutube}
+              />
+            )}
+
+            {activeTab === WorkspaceTab.Analytics && isOwner && (
+              <AnalyticsView
+                state={state}
+                theme={activeTheme}
+                ownerToken={ownerToken}
+                onUpdateState={updatePortfolioAndPersist}
+                onNavigateTab={handleSelectTab}
+                onSimulateQrVisit={async () => {
+                  const device = detectDeviceCategory(window.innerWidth);
+                  await fetch('/api/analytics/event', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ type: 'view', device, source: 'qr' }),
+                  });
+                  setState((prev) => recordPageView(prev, device, 'qr'));
+                }}
+                onResetAnalytics={async () => {
+                  const res = await fetch('/api/analytics/reset', {
+                    method: 'POST',
+                    headers: { Authorization: `Bearer ${ownerToken}` },
+                  });
+                  if (res.ok) {
+                    setState((await res.json()) as PortfolioState);
+                  }
+                }}
+                onRecordDemoVisit={async (device: DeviceViewport) => {
+                  await fetch('/api/analytics/event', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ type: 'view', device, source: 'direct' }),
+                  });
+                  setState((prev) => recordPageView(prev, device, 'direct'));
+                }}
+              />
+            )}
+
+            {activeTab === WorkspaceTab.Customize && isOwner && (
+              <CustomizeView
+                state={state}
+                theme={activeTheme}
+                ownerToken={ownerToken}
+                envPasscodeManaged={ownerSession.envConfigured}
+                unlockedLinkIds={unlockedLinkIds}
+                onUpdateState={updatePortfolioAndPersist}
+                onLockNow={() => setManualLockPreview(true)}
+              />
+            )}
+
+            {activeTab === WorkspaceTab.Share && (
+              <ShareQrView
+                state={state}
+                theme={activeTheme}
+                isOwner={isOwner}
+                onSimulateQrScan={async () => {
+                  const device = detectDeviceCategory(window.innerWidth);
+                  await fetch('/api/analytics/event', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ type: 'view', device, source: 'qr' }),
+                  });
+                  if (isOwner) {
+                    setState((prev) => recordPageView(prev, device, 'qr'));
+                  }
+                }}
+              />
+            )}
+          </motion.div>
+        </AnimatePresence>
+      </main>
+
+      <footer className={`border-t py-6 ${palette.border}`}>
+        <div className="mx-auto flex max-w-[1160px] flex-col gap-3 px-4 text-xs sm:px-6">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <p className={palette.textSecondary}>
+              © 2026 {state.profile.name} ({state.profile.handle})
+            </p>
+            <div className="flex items-center gap-4">
+              <button
+                type="button"
+                onClick={() => setActiveTab(WorkspaceTab.Share)}
+                className={`hover:underline ${palette.textSecondary}`}
+              >
+                QR Code
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  isOwner
+                    ? setActiveTab(WorkspaceTab.Customize)
+                    : setAuthModalOpen(true)
+                }
+                className={`hover:underline ${palette.textSecondary}`}
+              >
+                {isOwner ? 'Link Dropper' : 'Owner Sign In'}
+              </button>
+            </div>
+          </div>
+          <div className={`border-t pt-3 ${palette.border}`}>
+            <span className={`block break-all font-mono text-xs ${palette.textSecondary}`}>
+              {buildShareUrl(state.customDomain).replace(/^https?:\/\//, '')}
+            </span>
+          </div>
+        </div>
+      </footer>
+
+      <LinkActionModal
+        link={liveSelectedLink}
+        isOwner={isOwner}
+        passcodeHash={state.security.passcodeHash}
+        hint={state.security.hint}
+        isDefaultDemoCode={state.security.isDefaultDemoCode}
+        alreadyUnlocked={
+          liveSelectedLink ? unlockedLinkIds.includes(liveSelectedLink.id) : false
+        }
+        onClose={() => setSelectedLink(null)}
+        onUnlockLink={handleUnlockLink}
+        theme={activeTheme}
+        darkMode={state.darkMode}
+      />
+
+      <OwnerAuthModal
+        open={authModalOpen}
+        sessionStatus={ownerSession}
+        onClose={() => setAuthModalOpen(false)}
+        onAuthenticated={handleOwnerAuthenticated}
+        theme={activeTheme}
+        darkMode={state.darkMode}
+      />
+      </div>
+    </div>
+  );
+}

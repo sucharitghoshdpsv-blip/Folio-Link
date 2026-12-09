@@ -1,0 +1,61 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+  }
+
+  body {
+    font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    text-rendering: optimizeLegibility;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.font-editorial {
+  font-family: "Fraunces", Georgia, serif;
+}
+
+.font-pastel-serif {
+  font-family: "Cormorant Garamond", Georgia, serif;
+}
+
+.font-cyber {
+  font-family: "Outfit", system-ui, sans-serif;
+}
+
+.font-pro {
+  font-family: "Plus Jakarta Sans", system-ui, sans-serif;
+}
+
+.font-body-dm {
+  font-family: "DM Sans", system-ui, sans-serif;
+}
+
+.font-retro-mono {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+}
+
+/* Foldable dual-screen segment awareness */
+@media (horizontal-viewport-segments: 2) {
+  .foldable-split-grid {
+    display: grid;
+    grid-template-columns: env(viewport-segment-width 0 0) env(viewport-segment-width 1 0);
+    column-gap: calc(env(viewport-segment-left 1 0) - env(viewport-segment-right 0 0));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

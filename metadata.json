@@ -1,0 +1,6 @@
+{
+  "name": "FolioLink — Personal Portfolio & Link Hub",
+  "description": "Responsive personal portfolio link-in-bio hub for mobile, foldable, tablet, and desktop with five customizable themes, dark mode, analytics, QR codes, custom domain routing, password protection, and SEO tools.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
