@@ -1,18 +1,22 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   Check,
   Copy,
+  Download,
+  ExternalLink,
+  Link2,
   Lock,
   Mail,
-  Moon,
   QrCode,
   RefreshCw,
-  Sun,
   Unlock,
 } from 'lucide-react';
-import { motion } from 'motion/react';
-import { PORTFOLIO_THEMES, ThemeTokens } from '../data/themes';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import QRCode from 'qrcode';
+import { ProfileCard } from '@/components/ui/profile-card';
+import { CocoScrollHero } from './CocoScrollHero';
+import { ThemeTokens } from '../data/themes';
 import {
   DeviceViewport,
   LinkCategory,
@@ -21,6 +25,12 @@ import {
   SocialAccount,
   ThemeId,
 } from '../types/portfolio';
+import { buildShareUrl } from '../utils/domain';
+import { sanitizeHrefUrl, sanitizeSafeAssetUrl } from '../utils/linkExtractor';
+import {
+  buildSocialHoverProfileData,
+  supportsSocialHoverPopup,
+} from '../utils/socialHover';
 import { resolveSocialFollowerDisplay } from '../utils/socialSync';
 import { SocialPlatformIcon } from './SocialIcons';
 
@@ -34,7 +44,6 @@ interface PortfolioViewProps {
   onToggleDarkMode: () => void;
   onOpenLink: (link: PortfolioLink) => void;
   onSocialClick: (social: SocialAccount) => void;
-  onOpenQrView: () => void;
   onSubscribeEmail?: (email: string) => Promise<{ ok: boolean; message: string }>;
   onRefreshYoutube?: () => Promise<{ ok: boolean; message: string }>;
 }
@@ -62,11 +71,10 @@ export function PortfolioView({
   isOwner,
   unlockedLinkIds,
   forcedViewport,
-  onSelectTheme,
-  onToggleDarkMode,
+  onSelectTheme: _onSelectTheme,
+  onToggleDarkMode: _onToggleDarkMode,
   onOpenLink,
   onSocialClick,
-  onOpenQrView,
   onSubscribeEmail,
   onRefreshYoutube,
 }: PortfolioViewProps) {
@@ -78,10 +86,62 @@ export function PortfolioView({
     message: string;
   }>({ status: 'idle', message: '' });
   const [copiedEmail, setCopiedEmail] = useState(false);
+  const [copiedWebsiteLink, setCopiedWebsiteLink] = useState(false);
+  const [qrPngUrl, setQrPngUrl] = useState('');
+  const [qrSvgText, setQrSvgText] = useState('');
+  const [qrHoverOpen, setQrHoverOpen] = useState(false);
+  const [qrHoverVertical, setQrHoverVertical] = useState<'above' | 'below'>('above');
   const [refreshingShorts, setRefreshingShorts] = useState(false);
   const [refreshStatus, setRefreshStatus] = useState<string>('');
+  const [hoveredSocialId, setHoveredSocialId] = useState<string | null>(null);
+  const [hoverPlacement, setHoverPlacement] = useState<{
+    vertical: 'above' | 'below';
+    align: 'left' | 'center' | 'right';
+  }>({ vertical: 'below', align: 'center' });
+  const hoverCloseTimerRef = useRef<number | null>(null);
+  const qrHoverCloseTimerRef = useRef<number | null>(null);
+  const bioHubRef = useRef<HTMLDivElement>(null);
+  const shouldReduceMotion = useReducedMotion();
 
   const palette = state.darkMode ? theme.dark : theme.light;
+  const siteShareUrl = buildShareUrl(state.customDomain);
+  const siteHostDisplay = siteShareUrl.replace(/^https?:\/\//, '');
+  const qrStyle = state.qrColorStyle === 'classic' ? 'classic' : 'theme';
+  const qrFgColor = qrStyle === 'theme' ? palette.qrForeground : '#0F172A';
+  const qrBgColor = qrStyle === 'theme' ? palette.qrBackground : '#FFFFFF';
+
+  useEffect(() => {
+    let active = true;
+    async function generateQr() {
+      try {
+        const [dataUrl, svgString] = await Promise.all([
+          QRCode.toDataURL(siteShareUrl, {
+            width: 512,
+            margin: 2,
+            color: { dark: qrFgColor, light: qrBgColor },
+          }),
+          QRCode.toString(siteShareUrl, {
+            type: 'svg',
+            margin: 2,
+            color: { dark: qrFgColor, light: qrBgColor },
+          }),
+        ]);
+        if (active) {
+          setQrPngUrl(dataUrl);
+          setQrSvgText(svgString);
+        }
+      } catch {
+        if (active) {
+          setQrPngUrl('');
+          setQrSvgText('');
+        }
+      }
+    }
+    void generateQr();
+    return () => {
+      active = false;
+    };
+  }, [siteShareUrl, qrFgColor, qrBgColor]);
   const visibleLinks = state.links.filter((link) => {
     if (!link.visible) return false;
     return matchesCategoryFilter(link.category, filter);
@@ -90,33 +150,15 @@ export function PortfolioView({
   const featuredLinks = visibleLinks.filter((l) => l.featured);
   const directoryLinks = visibleLinks.filter((l) => !l.featured);
   const enabledSocials = state.socials.filter((s) => s.enabled);
-  const socialMetrics = state.publicSocialStats?.length
-    ? state.publicSocialStats
-    : state.insightsConfig?.liveSocialMetrics?.platforms;
+  const socialMetrics = state.insightsConfig?.liveSocialMetrics?.platforms?.length
+    ? state.insightsConfig.liveSocialMetrics.platforms
+    : state.publicSocialStats;
 
   const isForcedMobile = forcedViewport === DeviceViewport.Mobile;
-  const isForcedSplit =
-    forcedViewport === DeviceViewport.Foldable ||
-    forcedViewport === DeviceViewport.Tablet ||
-    forcedViewport === DeviceViewport.Laptop;
 
-  const mainGridClass = isForcedMobile
-    ? 'grid grid-cols-1 gap-8'
-    : isForcedSplit
-      ? 'grid grid-cols-12 gap-8 items-start'
-      : 'foldable-split-grid grid grid-cols-1 gap-8 sm:grid-cols-12 sm:gap-7 lg:gap-12 items-start';
-
-  const leftColClass = isForcedMobile
-    ? 'col-span-1'
-    : forcedViewport === DeviceViewport.Foldable || isForcedSplit
-      ? 'col-span-5'
-      : 'sm:col-span-5 lg:col-span-5 lg:sticky lg:top-24';
-
-  const rightColClass = isForcedMobile
-    ? 'col-span-1'
-    : forcedViewport === DeviceViewport.Foldable || isForcedSplit
-      ? 'col-span-7'
-      : 'sm:col-span-7 lg:col-span-7';
+  const mainGridClass = 'grid grid-cols-1 gap-8';
+  const leftColClass = 'col-span-1 w-full';
+  const rightColClass = 'col-span-1 w-full';
 
   const featuredSecondaryGridClass = isForcedMobile
     ? 'grid grid-cols-1 gap-4'
@@ -156,113 +198,200 @@ export function PortfolioView({
     }
   }
 
-  return (
-    <div className={`mx-auto w-full max-w-[1160px] px-4 py-6 sm:px-6 sm:py-10 ${theme.bodyFontClass}`}>
-      {/* Compact Workspace Bar: Owner-only Theme Swatches + Light/Dark Switch + QR Pass */}
-      {!forcedViewport && (
-        <div
-          className={`mb-8 flex flex-col gap-3 border-b pb-4 ${
-            isOwner
-              ? 'sm:flex-row sm:items-center sm:justify-between'
-              : 'sm:flex-row sm:items-center sm:justify-end'
-          } ${palette.border}`}
-        >
-          {isOwner && (
-            <div className="flex items-center gap-2 overflow-x-auto pb-1 sm:pb-0">
-              <span className={`mr-1 text-xs font-medium shrink-0 ${palette.textSecondary}`}>
-                Theme
-              </span>
-              {(Object.values(PORTFOLIO_THEMES) as ThemeTokens[]).map((item) => {
-                const active = state.theme === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => onSelectTheme(item.id)}
-                    aria-pressed={active}
-                    className={`px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors duration-150 ${theme.radiusClass} ${
-                      active
-                        ? `${palette.accentBg} ${palette.accentSolidText}`
-                        : `border ${palette.surface} ${palette.border} ${palette.textSecondary} hover:opacity-85`
-                    }`}
-                  >
-                    {item.name.split(' ')[0]}
-                  </button>
-                );
-              })}
-            </div>
-          )}
+  function clearHoverCloseTimer() {
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
+    }
+  }
 
-          <div className="flex items-center justify-end gap-3">
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={onToggleDarkMode}
-                aria-label={state.darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
-                className={`inline-flex items-center gap-1.5 border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${palette.surface} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
-              >
-                {state.darkMode ? (
-                  <>
-                    <Sun className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Light</span>
-                  </>
-                ) : (
-                  <>
-                    <Moon className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Dark</span>
-                  </>
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={onOpenQrView}
-                className={`inline-flex items-center gap-1.5 border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${palette.surface} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
-              >
-                <QrCode className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>QR Pass</span>
-              </button>
-            </div>
-          </div>
-        </div>
+  function openSocialHover(socialId: string, anchorEl: HTMLElement | null) {
+    if (isForcedMobile) return;
+    clearHoverCloseTimer();
+    if (anchorEl && typeof window !== 'undefined') {
+      const rect = anchorEl.getBoundingClientRect();
+      const spaceBelow = window.innerHeight - rect.bottom;
+      const spaceAbove = rect.top;
+      const vertical: 'above' | 'below' =
+        spaceBelow >= 395 || spaceBelow >= spaceAbove ? 'below' : 'above';
+      let align: 'left' | 'center' | 'right' = 'center';
+      if (rect.left < 160) {
+        align = 'left';
+      } else if (window.innerWidth - rect.right < 160) {
+        align = 'right';
+      }
+      setHoverPlacement({ vertical, align });
+    }
+    setHoveredSocialId(socialId);
+  }
+
+  function scheduleCloseSocialHover() {
+    clearHoverCloseTimer();
+    hoverCloseTimerRef.current = window.setTimeout(() => {
+      setHoveredSocialId(null);
+    }, 120);
+  }
+
+  function clearQrHoverTimer() {
+    if (qrHoverCloseTimerRef.current !== null) {
+      window.clearTimeout(qrHoverCloseTimerRef.current);
+      qrHoverCloseTimerRef.current = null;
+    }
+  }
+
+  function openQrHover(anchorEl: HTMLElement | null) {
+    if (isForcedMobile) return;
+    clearQrHoverTimer();
+    if (anchorEl && typeof window !== 'undefined') {
+      const rect = anchorEl.getBoundingClientRect();
+      const spaceBelow = window.innerHeight - rect.bottom;
+      const spaceAbove = rect.top;
+      setQrHoverVertical(spaceAbove >= 260 || spaceAbove >= spaceBelow ? 'above' : 'below');
+    }
+    setQrHoverOpen(true);
+  }
+
+  function scheduleCloseQrHover() {
+    clearQrHoverTimer();
+    qrHoverCloseTimerRef.current = window.setTimeout(() => {
+      setQrHoverOpen(false);
+    }, 120);
+  }
+
+  async function handleCopyWebsiteLink() {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(siteShareUrl);
+      } else {
+        throw new Error('Clipboard API unavailable');
+      }
+    } catch {
+      if (typeof document !== 'undefined') {
+        const el = document.createElement('textarea');
+        el.value = siteShareUrl;
+        el.setAttribute('readonly', '');
+        el.style.position = 'fixed';
+        el.style.opacity = '0';
+        document.body.appendChild(el);
+        el.select();
+        try {
+          document.execCommand('copy');
+        } catch {
+          // Ignore fallback errors in restricted environments
+        }
+        document.body.removeChild(el);
+      }
+    }
+    setCopiedWebsiteLink(true);
+    setTimeout(() => setCopiedWebsiteLink(false), 1800);
+  }
+
+  function handleDownloadQrPng() {
+    if (!qrPngUrl) return;
+    const a = document.createElement('a');
+    a.href = qrPngUrl;
+    a.download = `${state.profile.name.toLowerCase().replace(/\s+/g, '-')}-qr.png`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  }
+
+  function handleDownloadQrSvg() {
+    if (!qrSvgText) return;
+    const blob = new Blob([qrSvgText], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${state.profile.name.toLowerCase().replace(/\s+/g, '-')}-qr.svg`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
+
+  const featuredOgThumb =
+    sanitizeSafeAssetUrl(
+      state.links.find((l) => l.featured && l.thumbnail)?.thumbnail ?? '',
+    ) || '/src/assets/images/coco_banner_happy_1796801797278.jpg';
+
+  const showHeroIntro = !forcedViewport;
+
+  return (
+    <>
+      {showHeroIntro && (
+        <CocoScrollHero
+          profile={state.profile}
+          theme={theme}
+          darkMode={state.darkMode}
+          onScrollToHub={() =>
+            bioHubRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+          }
+        />
       )}
 
-      {/* Main Responsive Grid: Mobile, Foldable dual-pane, Tablet, and Laptop */}
-      <div className={mainGridClass}>
-        {/* Left Column: Coco Identity, Handle, Bio, Subscribe, Verified Socials, Contact */}
+      <motion.div
+        ref={bioHubRef}
+        id="bio-hub-main"
+        initial={
+          showHeroIntro && !shouldReduceMotion ? { opacity: 0, y: 36 } : false
+        }
+        whileInView={{ opacity: 1, y: 0 }}
+        viewport={{ once: true, amount: 0.06 }}
+        transition={{ duration: 0.6, ease: [0.22, 1, 0.36, 1] }}
+        className={`mx-auto w-full max-w-[1160px] px-4 py-6 sm:px-6 sm:py-10 ${theme.bodyFontClass}`}
+      >
+        {/* Main Responsive Grid: Mobile, Foldable dual-pane, Tablet, and Laptop */}
+        <div className={mainGridClass}>
+        {/* Top Hero Card: Coco Identity, Handle, Bio, CTA, Verified Socials, Subscribe & Contact */}
         <aside className={leftColClass}>
           <div
-            className={`${theme.cardBorderWidthClass} p-6 sm:p-7 transition-colors duration-200 ${palette.surface} ${palette.border} ${theme.radiusClass} ${theme.cardShadowClass}`}
+            className={`${theme.cardBorderWidthClass} p-6 ${isForcedMobile ? '' : 'sm:p-8 lg:p-10'} transition-colors duration-200 ${palette.surface} ${palette.border} ${theme.radiusClass} ${theme.cardShadowClass}`}
           >
-            <div className="flex items-center gap-5">
-              <div
-                className={`h-20 w-20 sm:h-24 sm:w-24 shrink-0 overflow-hidden border ${palette.surfaceSubtle} ${palette.border} rounded-full`}
-              >
-                {!failedImages['avatar'] && state.profile.avatarUrl ? (
-                  <img
-                    src={state.profile.avatarUrl}
-                    alt={`${state.profile.name} portrait`}
-                    referrerPolicy="no-referrer"
-                    onError={() =>
-                      setFailedImages((prev) => ({ ...prev, avatar: true }))
-                    }
-                    className="h-full w-full object-cover"
-                  />
-                ) : (
-                  <div
-                    className={`flex h-full w-full items-center justify-center text-lg font-semibold ${theme.displayFontClass} ${palette.textPrimary}`}
-                  >
-                    {state.profile.name
-                      .split(' ')
-                      .map((n) => n[0])
-                      .join('')
-                      .slice(0, 2)}
-                  </div>
-                )}
+            <div className="flex flex-col items-center text-center gap-4">
+              <div className="relative shrink-0">
+                {/* Glow behind avatar */}
+                <div
+                  className="absolute -inset-2.5 rounded-full opacity-60 transition-opacity duration-300 dark:opacity-80"
+                  style={{
+                    backgroundColor: theme.accentHex,
+                    filter: 'blur(22px)',
+                  }}
+                  aria-hidden="true"
+                />
+                <div
+                  className={`relative ${isForcedMobile ? 'h-28 w-28' : 'h-32 w-32 sm:h-40 sm:w-40'} overflow-hidden border-2 ${palette.surfaceSubtle} ${palette.border} rounded-full`}
+                  style={{
+                    boxShadow: `0 0 36px -4px ${theme.accentHex}88`,
+                  }}
+                >
+                  {!failedImages['avatar'] && sanitizeSafeAssetUrl(state.profile.avatarUrl) ? (
+                    <img
+                      src={sanitizeSafeAssetUrl(state.profile.avatarUrl)!}
+                      alt={`${state.profile.name} portrait`}
+                      referrerPolicy="no-referrer"
+                      onError={() =>
+                        setFailedImages((prev) => ({ ...prev, avatar: true }))
+                      }
+                      className="h-full w-full object-cover"
+                    />
+                  ) : (
+                    <div
+                      className={`flex h-full w-full items-center justify-center text-2xl font-semibold ${theme.displayFontClass} ${palette.textPrimary}`}
+                    >
+                      {state.profile.name
+                        .split(' ')
+                        .map((n) => n[0])
+                        .join('')
+                        .slice(0, 2)}
+                    </div>
+                  )}
+                </div>
               </div>
 
               <div className="min-w-0">
                 <h1
-                  className={`text-2xl sm:text-3xl font-semibold tracking-tight text-balance ${theme.displayFontClass} ${palette.textPrimary}`}
+                  style={{ fontSize: 28, lineHeight: '41px' }}
+                  className={`font-semibold tracking-tight text-balance ${theme.displayFontClass} ${palette.textPrimary}`}
                 >
                   {state.profile.name}
                 </h1>
@@ -277,7 +406,7 @@ export function PortfolioView({
 
             {/* Zero-pill clean unboxed metadata */}
             <div
-              className={`mt-5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs ${palette.textSecondary}`}
+              className={`mt-4 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-xs ${palette.textSecondary}`}
             >
               <span>{state.profile.availability}</span>
               <span aria-hidden="true">·</span>
@@ -285,154 +414,282 @@ export function PortfolioView({
             </div>
 
             <p
-              className={`mt-3 max-w-[65ch] text-sm leading-relaxed ${palette.textSecondary}`}
+              className={`mt-3 max-w-[65ch] text-sm leading-relaxed text-center mx-auto ${palette.textSecondary}`}
             >
               {state.profile.bio}
             </p>
 
             {/* Primary CTA */}
-            <div className="mt-6">
+            <div className="mt-6 flex justify-center">
               <a
-                href={state.profile.primaryCtaUrl}
+                href={sanitizeHrefUrl(state.profile.primaryCtaUrl) ?? '#'}
                 target="_blank"
                 rel="noopener noreferrer"
-                className={`inline-flex min-h-[44px] w-full items-center justify-center gap-2 px-5 py-2.5 text-sm font-medium transition-transform duration-150 active:scale-[0.99] ${theme.radiusClass} ${palette.accentBg} ${palette.accentSolidText}`}
+                className={`inline-flex min-h-[44px] ${isForcedMobile ? 'w-full' : 'w-full sm:w-auto sm:min-w-[260px]'} items-center justify-center gap-2 px-6 py-2.5 text-sm font-medium transition-transform duration-150 active:scale-[0.99] ${theme.radiusClass} ${palette.accentBg} ${palette.accentSolidText}`}
               >
                 <span>{state.profile.primaryCtaLabel}</span>
                 <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
               </a>
             </div>
 
-            {/* Newsletter / Flock Subscribe (inspired by link.me/coco_the_birb) */}
-            {onSubscribeEmail && (
-              <form
-                onSubmit={handleSubscribeSubmit}
-                className={`mt-5 border-t pt-5 ${palette.border}`}
-              >
-                <label
-                  htmlFor="flock-subscribe-email"
-                  className={`mb-2 block text-xs font-medium ${palette.textSecondary}`}
-                >
-                  Flock Updates
-                </label>
-                <div className="flex items-center gap-2">
-                  <input
-                    id="flock-subscribe-email"
-                    type="email"
-                    value={subscriberEmail}
-                    onChange={(e) => setSubscriberEmail(e.target.value)}
-                    placeholder="Your@email.com"
-                    className={`min-w-0 flex-1 border px-3 py-2 text-xs focus:outline-none focus:ring-2 ${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
-                  />
-                  <button
-                    type="submit"
-                    disabled={subState.status === 'submitting' || !subscriberEmail.trim()}
-                    className={`px-3.5 py-2 text-xs font-medium whitespace-nowrap shrink-0 disabled:opacity-50 ${theme.radiusClass} ${palette.accentBg} ${palette.accentSolidText}`}
-                  >
-                    {subState.status === 'submitting' ? 'Saving...' : 'Subscribe'}
-                  </button>
-                </div>
-                {subState.message && (
-                  <p
-                    role="status"
-                    className={`mt-2 text-xs ${
-                      subState.status === 'error'
-                        ? 'text-rose-600 dark:text-rose-400'
-                        : palette.accentText
-                    }`}
-                  >
-                    {subState.message}
-                  </p>
-                )}
-              </form>
-            )}
-
             {/* Social Media Integration Strip */}
             {enabledSocials.length > 0 && (
-              <div className={`mt-6 border-t pt-5 ${palette.border}`}>
-                <p className={`mb-3 text-xs font-medium ${palette.textSecondary}`}>
+              <div className={`mt-7 border-t pt-6 ${palette.border}`}>
+                <p className={`mb-3 text-xs font-medium ${isForcedMobile ? '' : 'sm:text-center'} ${palette.textSecondary}`}>
                   Social Channels
                 </p>
-                <div className="grid grid-cols-2 gap-2">
+                <div className={isForcedMobile ? 'grid grid-cols-2 gap-2' : 'grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5'}>
                   {enabledSocials.map((social) => {
                     const followerDisplay = resolveSocialFollowerDisplay(
                       social,
                       socialMetrics,
                     );
+                    const hasHoverPopup =
+                      !isForcedMobile && supportsSocialHoverPopup(social.platform);
+                    const isHovered = hasHoverPopup && hoveredSocialId === social.id;
+                    const hoverCardData = hasHoverPopup
+                      ? buildSocialHoverProfileData(
+                          social,
+                          state.profile,
+                          socialMetrics,
+                          false,
+                        )
+                      : null;
+
+                    const verticalPosClass =
+                      hoverPlacement.vertical === 'above'
+                        ? 'bottom-full pb-2.5'
+                        : 'top-full pt-2.5';
+                    const alignPosClass =
+                      hoverPlacement.align === 'left'
+                        ? 'left-0'
+                        : hoverPlacement.align === 'right'
+                          ? 'right-0'
+                          : 'left-1/2 -translate-x-1/2';
+
                     return (
-                      <a
+                      <div
                         key={social.id}
-                        href={social.url}
-                        target={social.url.startsWith('mailto:') ? undefined : '_blank'}
-                        rel={
-                          social.url.startsWith('mailto:')
-                            ? undefined
-                            : 'noopener noreferrer'
-                        }
-                        title={followerDisplay?.title}
-                        onClick={() => onSocialClick(social)}
-                        className={`group flex min-h-[56px] items-start gap-2.5 border px-3 py-2.5 text-xs transition-[transform,border-color,box-shadow,background-color] duration-200 hover:-translate-y-0.5 ${palette.surfaceSubtle} ${palette.border} ${palette.linkHoverClass} ${palette.textPrimary} ${theme.radiusClass}`}
+                        className={`relative ${isHovered ? 'z-40' : 'z-10 hover:z-30'}`}
+                        onMouseEnter={(e) => {
+                          if (hasHoverPopup) {
+                            openSocialHover(social.id, e.currentTarget);
+                          }
+                        }}
+                        onMouseLeave={() => {
+                          if (hasHoverPopup) {
+                            scheduleCloseSocialHover();
+                          }
+                        }}
+                        onFocus={(e) => {
+                          if (hasHoverPopup) {
+                            openSocialHover(social.id, e.currentTarget);
+                          }
+                        }}
+                        onBlur={(e) => {
+                          if (
+                            hasHoverPopup &&
+                            !e.currentTarget.contains(e.relatedTarget as Node | null)
+                          ) {
+                            setHoveredSocialId((prev) =>
+                              prev === social.id ? null : prev,
+                            );
+                          }
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape' && isHovered) {
+                            setHoveredSocialId(null);
+                          }
+                        }}
                       >
-                        <SocialPlatformIcon
-                          platform={social.platform}
-                          className={`mt-0.5 h-4 w-4 shrink-0 ${palette.accentText}`}
-                        />
-                        <div className="min-w-0 flex-1">
-                          <span className="block truncate font-medium">
-                            {social.label}
-                          </span>
-                          <span className={`block truncate text-[11px] ${palette.textSecondary}`}>
-                            {social.handle}
-                          </span>
-                          {followerDisplay && (
-                            <span
-                              aria-label={followerDisplay.ariaLabel}
-                              className={`mt-1 block truncate text-[11px] font-medium tabular-nums ${
-                                followerDisplay.isLive
-                                  ? palette.accentText
-                                  : palette.textSecondary
-                              }`}
-                            >
-                              {followerDisplay.text}
+                        <a
+                          href={sanitizeHrefUrl(social.url) ?? '#'}
+                          target={social.url.startsWith('mailto:') ? undefined : '_blank'}
+                          rel={
+                            social.url.startsWith('mailto:')
+                              ? undefined
+                              : 'noopener noreferrer'
+                          }
+                          title={hasHoverPopup ? undefined : followerDisplay?.title}
+                          onClick={() => onSocialClick(social)}
+                          className={`group social-profile-badge flex min-h-[56px] items-start gap-2.5 border px-3 py-2.5 text-left text-xs ${palette.surfaceSubtle} ${palette.border} ${palette.linkHoverClass} ${palette.textPrimary} ${theme.radiusClass}`}
+                        >
+                          <SocialPlatformIcon
+                            platform={social.platform}
+                            className={`mt-0.5 h-4 w-4 shrink-0 transition-[transform,filter] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] group-hover:scale-110 group-hover:drop-shadow-[0_0_8px_rgba(var(--lg-accent-rgb),0.55)] ${palette.accentText}`}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <span className="block truncate font-medium">
+                              {social.label}
                             </span>
+                            <span className={`block truncate text-[11px] ${palette.textSecondary}`}>
+                              {social.handle}
+                            </span>
+                            {followerDisplay && (
+                              <span
+                                aria-label={followerDisplay.ariaLabel}
+                                className={`mt-1 block truncate text-[11px] font-medium tabular-nums ${
+                                  followerDisplay.isLive
+                                    ? palette.accentText
+                                    : palette.textSecondary
+                                }`}
+                              >
+                                {followerDisplay.text}
+                              </span>
+                            )}
+                          </div>
+                        </a>
+
+                        <AnimatePresence>
+                          {isHovered && hoverCardData && (
+                            <motion.div
+                              role="dialog"
+                              aria-label={`${social.label} profile preview`}
+                              initial={{
+                                opacity: 0,
+                                y: hoverPlacement.vertical === 'above' ? 8 : -8,
+                                scale: 0.96,
+                              }}
+                              animate={{ opacity: 1, y: 0, scale: 1 }}
+                              exit={{
+                                opacity: 0,
+                                y: hoverPlacement.vertical === 'above' ? 8 : -8,
+                                scale: 0.96,
+                              }}
+                              transition={{ duration: 0.16, ease: 'easeOut' }}
+                              onMouseEnter={clearHoverCloseTimer}
+                              onMouseLeave={scheduleCloseSocialHover}
+                              className={`hidden sm:block absolute z-50 ${verticalPosClass} ${alignPosClass}`}
+                            >
+                              <div className="relative">
+                                <a
+                                  href={sanitizeHrefUrl(social.url) ?? '#'}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  aria-label={`Open ${social.label} (${social.handle})`}
+                                  onClick={() => onSocialClick(social)}
+                                  className="absolute top-4 right-4 z-20 inline-flex h-8 w-8 items-center justify-center rounded-full border border-white/25 bg-black/55 text-white backdrop-blur-md transition-transform hover:scale-105"
+                                >
+                                  <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
+                                </a>
+                                <ProfileCard
+                                  name={hoverCardData.name}
+                                  description={hoverCardData.description}
+                                  image={hoverCardData.image}
+                                  imagePositionClass={hoverCardData.imagePositionClass}
+                                  isVerified={hoverCardData.isVerified}
+                                  followers={hoverCardData.followers}
+                                  followersDisplay={hoverCardData.followersDisplay}
+                                  followersLabel={hoverCardData.followersLabel}
+                                  secondaryDisplay={hoverCardData.secondaryDisplay}
+                                  secondaryLabel={hoverCardData.secondaryLabel}
+                                  ctaLabel={hoverCardData.ctaLabel}
+                                  ctaHref={hoverCardData.ctaUrl}
+                                  followingLabel={hoverCardData.followingLabel}
+                                  isFollowing={false}
+                                  platformBadge={
+                                    <>
+                                      <SocialPlatformIcon
+                                        platform={social.platform}
+                                        className="h-3.5 w-3.5 text-white"
+                                      />
+                                      <span>{social.label}</span>
+                                    </>
+                                  }
+                                  onFollow={() => {
+                                    onSocialClick(social);
+                                  }}
+                                />
+                              </div>
+                            </motion.div>
                           )}
-                        </div>
-                      </a>
+                        </AnimatePresence>
+                      </div>
                     );
                   })}
                 </div>
               </div>
             )}
 
-            {/* Contact Email Box */}
-            {state.profile.contactEmail && (
-              <div className={`mt-5 border-t pt-5 ${palette.border}`}>
-                <p className={`mb-2 text-xs font-medium ${palette.textSecondary}`}>
-                  Direct Contact
-                </p>
-                <div
-                  className={`flex items-center justify-between gap-2 border px-3 py-2 text-xs ${palette.surfaceSubtle} ${palette.border} ${theme.radiusClass}`}
-                >
-                  <a
-                    href={`mailto:${state.profile.contactEmail}`}
-                    className={`flex min-w-0 items-center gap-2 hover:underline ${palette.textPrimary}`}
-                  >
-                    <Mail className={`h-3.5 w-3.5 shrink-0 ${palette.accentText}`} aria-hidden="true" />
-                    <span className="truncate font-mono">{state.profile.contactEmail}</span>
-                  </a>
-                  <button
-                    type="button"
-                    onClick={handleCopyEmail}
-                    aria-label="Copy contact email"
-                    className={`flex h-7 w-7 shrink-0 items-center justify-center border ${palette.surface} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
-                  >
-                    {copiedEmail ? (
-                      <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                    ) : (
-                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+            {/* Newsletter Subscribe + Direct Contact */}
+            {(onSubscribeEmail || state.profile.contactEmail) && (
+              <div
+                className={`mt-6 border-t pt-5 ${palette.border} ${
+                  !isForcedMobile && onSubscribeEmail && state.profile.contactEmail
+                    ? 'grid grid-cols-1 gap-5 md:grid-cols-2 md:items-start'
+                    : 'space-y-5'
+                }`}
+              >
+                {onSubscribeEmail && (
+                  <form onSubmit={handleSubscribeSubmit}>
+                    <label
+                      htmlFor="flock-subscribe-email"
+                      className={`mb-2 block text-xs font-medium ${palette.textSecondary}`}
+                    >
+                      Flock Updates
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        id="flock-subscribe-email"
+                        type="email"
+                        value={subscriberEmail}
+                        onChange={(e) => setSubscriberEmail(e.target.value)}
+                        placeholder="Your@email.com"
+                        className={`min-w-0 flex-1 border px-3 py-2 text-xs focus:outline-none focus:ring-2 ${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
+                      />
+                      <button
+                        type="submit"
+                        disabled={subState.status === 'submitting' || !subscriberEmail.trim()}
+                        className={`px-3.5 py-2 text-xs font-medium whitespace-nowrap shrink-0 disabled:opacity-50 ${theme.radiusClass} ${palette.accentBg} ${palette.accentSolidText}`}
+                      >
+                        {subState.status === 'submitting' ? 'Saving...' : 'Subscribe'}
+                      </button>
+                    </div>
+                    {subState.message && (
+                      <p
+                        role="status"
+                        className={`mt-2 text-xs ${
+                          subState.status === 'error'
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : palette.accentText
+                        }`}
+                      >
+                        {subState.message}
+                      </p>
                     )}
-                  </button>
-                </div>
+                  </form>
+                )}
+
+                {state.profile.contactEmail && (
+                  <div>
+                    <p className={`mb-2 text-xs font-medium ${palette.textSecondary}`}>
+                      Direct Contact
+                    </p>
+                    <div
+                      className={`flex items-center justify-between gap-2 border px-3 py-2 text-xs ${palette.surfaceSubtle} ${palette.border} ${theme.radiusClass}`}
+                    >
+                      <a
+                        href={`mailto:${state.profile.contactEmail}`}
+                        className={`flex min-w-0 items-center gap-2 hover:underline ${palette.textPrimary}`}
+                      >
+                        <Mail className={`h-3.5 w-3.5 shrink-0 ${palette.accentText}`} aria-hidden="true" />
+                        <span className="truncate font-mono">{state.profile.contactEmail}</span>
+                      </a>
+                      <button
+                        type="button"
+                        onClick={handleCopyEmail}
+                        aria-label="Copy contact email"
+                        className={`flex h-7 w-7 shrink-0 items-center justify-center border ${palette.surface} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
+                      >
+                        {copiedEmail ? (
+                          <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -525,65 +782,70 @@ export function PortfolioView({
                       onClick={() => onOpenLink(lead)}
                       className={`group block w-full overflow-hidden ${theme.cardBorderWidthClass} text-left transition-[border-color,box-shadow,background-color] duration-200 ${palette.surface} ${palette.border} ${palette.linkHoverClass} ${theme.radiusClass} ${theme.cardShadowClass}`}
                     >
-                      <div className="aspect-[16/9] w-full overflow-hidden">
-                        {!failedImages[lead.id] && lead.thumbnail ? (
-                          <img
-                            src={lead.thumbnail}
-                            alt={lead.title}
-                            referrerPolicy="no-referrer"
-                            onError={() =>
-                              setFailedImages((prev) => ({ ...prev, [lead.id]: true }))
-                            }
-                            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
-                          />
-                        ) : (
-                          <div
-                            className={`flex h-full w-full items-center justify-center p-6 ${palette.surfaceSubtle}`}
-                          >
-                            <span
-                              className={`text-lg font-medium ${theme.displayFontClass} ${palette.textPrimary}`}
+                      <div className={isForcedMobile ? 'flex flex-col' : 'grid grid-cols-1 md:grid-cols-12'}>
+                        <div className={`aspect-[16/9] w-full overflow-hidden ${isForcedMobile ? '' : 'md:col-span-7'}`}>
+                          {!failedImages[lead.id] && lead.thumbnail && sanitizeSafeAssetUrl(lead.thumbnail) ? (
+                            <img
+                              src={sanitizeSafeAssetUrl(lead.thumbnail)!}
+                              alt={lead.title}
+                              referrerPolicy="no-referrer"
+                              onError={() =>
+                                setFailedImages((prev) => ({ ...prev, [lead.id]: true }))
+                              }
+                              className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
+                            />
+                          ) : (
+                            <div
+                              className={`flex h-full w-full items-center justify-center p-6 ${palette.surfaceSubtle}`}
                             >
-                              {lead.title}
-                            </span>
-                          </div>
-                        )}
-                      </div>
-                      <div className="p-5 sm:p-6">
-                        <div
-                          className={`flex flex-wrap items-center gap-2 text-xs ${palette.textSecondary}`}
-                        >
-                          <span>{lead.metricLabel || 'Featured'}</span>
-                          {lead.year && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span className="tabular-nums">{lead.year}</span>
-                            </>
-                          )}
-                          {isOwner && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span className="tabular-nums">
-                                {lead.clicks.toLocaleString()} clicks
+                              <span
+                                className={`text-lg font-medium ${theme.displayFontClass} ${palette.textPrimary}`}
+                              >
+                                {lead.title}
                               </span>
-                            </>
+                            </div>
                           )}
                         </div>
-                        <div className="mt-2 flex items-start justify-between gap-4">
+                        <div className={`flex flex-col justify-between p-5 sm:p-6 ${isForcedMobile ? '' : 'md:col-span-5 lg:p-7'}`}>
                           <div>
+                            <div
+                              className={`flex flex-wrap items-center gap-2 text-xs ${palette.textSecondary}`}
+                            >
+                              <span>{lead.metricLabel || 'Featured'}</span>
+                              {lead.year && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="tabular-nums">{lead.year}</span>
+                                </>
+                              )}
+                              {isOwner && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="tabular-nums">
+                                    {(lead.clicks ?? 0).toLocaleString()} clicks
+                                  </span>
+                                </>
+                              )}
+                            </div>
                             <h2
-                              className={`text-lg sm:text-xl font-semibold tracking-tight ${theme.displayFontClass} ${palette.textPrimary}`}
+                              className={`mt-2.5 text-lg sm:text-xl font-semibold tracking-tight ${theme.displayFontClass} ${palette.textPrimary}`}
                             >
                               {lead.title}
                             </h2>
-                            <p className={`mt-1 text-sm ${palette.textSecondary}`}>
+                            <p className={`mt-2 text-sm leading-relaxed ${palette.textSecondary}`}>
                               {lead.subtitle}
                             </p>
                           </div>
-                          <span
-                            className={`mt-1 flex h-9 w-9 shrink-0 items-center justify-center border transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 ${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
-                          >
-                            <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
-                          </span>
+                          <div className="mt-5 flex items-center justify-between gap-4">
+                            <span className={`text-xs font-medium ${palette.accentText}`}>
+                              Watch Featured Video
+                            </span>
+                            <span
+                              className={`flex h-9 w-9 shrink-0 items-center justify-center border transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 ${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
+                            >
+                              <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
+                            </span>
+                          </div>
                         </div>
                       </div>
                     </motion.button>
@@ -602,9 +864,9 @@ export function PortfolioView({
                           className={`group flex flex-col overflow-hidden ${theme.cardBorderWidthClass} text-left transition-[border-color,box-shadow,background-color] duration-200 ${palette.surface} ${palette.border} ${palette.linkHoverClass} ${theme.radiusClass} ${theme.cardShadowClass}`}
                         >
                           <div className="aspect-[4/3] w-full overflow-hidden">
-                            {!failedImages[item.id] && item.thumbnail ? (
+                            {!failedImages[item.id] && item.thumbnail && sanitizeSafeAssetUrl(item.thumbnail) ? (
                               <img
-                                src={item.thumbnail}
+                                src={sanitizeSafeAssetUrl(item.thumbnail)!}
                                 alt={item.title}
                                 referrerPolicy="no-referrer"
                                 onError={() =>
@@ -656,7 +918,7 @@ export function PortfolioView({
 
               {/* Curated Link Stack */}
               {directoryLinks.length > 0 && (
-                <div className="space-y-3">
+                <div className={isForcedMobile ? 'space-y-3' : 'grid grid-cols-1 gap-3.5 md:grid-cols-2'}>
                   {directoryLinks.map((item) => {
                     const isUnlocked = unlockedLinkIds.includes(item.id);
                     return (
@@ -670,12 +932,12 @@ export function PortfolioView({
                         className={`group flex min-h-[68px] w-full items-center justify-between gap-4 ${theme.cardBorderWidthClass} px-5 py-4 text-left transition-[border-color,box-shadow,background-color] duration-200 ${palette.surface} ${palette.border} ${palette.linkHoverClass} ${theme.radiusClass} ${theme.cardShadowClass}`}
                       >
                         <div className="flex min-w-0 items-center gap-3.5">
-                          {item.thumbnail && !failedImages[item.id] && (
+                          {item.thumbnail && !failedImages[item.id] && sanitizeSafeAssetUrl(item.thumbnail) && (
                             <div
                               className={`hidden sm:block h-14 w-24 shrink-0 overflow-hidden border ${palette.surfaceSubtle} ${palette.border} ${theme.radiusClass}`}
                             >
                               <img
-                                src={item.thumbnail}
+                                src={sanitizeSafeAssetUrl(item.thumbnail)!}
                                 alt=""
                                 referrerPolicy="no-referrer"
                                 onError={() =>
@@ -703,7 +965,7 @@ export function PortfolioView({
                                 <>
                                   <span aria-hidden="true">·</span>
                                   <span className="tabular-nums">
-                                    {item.clicks.toLocaleString()} clicks
+                                    {(item.clicks ?? 0).toLocaleString()} clicks
                                   </span>
                                 </>
                               )}
@@ -749,7 +1011,201 @@ export function PortfolioView({
             </>
           )}
         </section>
+
+        {/* Merged Clean QR Card (hover for OpenGraph Social Preview) + End-of-Page Website Link Copy */}
+        <section
+          id="bio-hub-qr"
+          aria-label="Clean QR Code and Website Link"
+          className="col-span-1 w-full space-y-5 pt-2"
+        >
+          <div
+            className={`${theme.cardBorderWidthClass} p-6 ${isForcedMobile ? '' : 'sm:p-8'} transition-colors duration-200 ${palette.surface} ${palette.border} ${theme.radiusClass} ${theme.cardShadowClass}`}
+          >
+            <div className="flex flex-col items-center text-center">
+              <div
+                className="relative inline-block"
+                onMouseEnter={(e) => openQrHover(e.currentTarget)}
+                onMouseLeave={scheduleCloseQrHover}
+                onFocus={(e) => openQrHover(e.currentTarget)}
+                onBlur={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setQrHoverOpen(false);
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && qrHoverOpen) {
+                    setQrHoverOpen(false);
+                  }
+                }}
+              >
+                <div
+                  tabIndex={isForcedMobile ? -1 : 0}
+                  aria-label="Bio Hub QR code. Hover or focus for OpenGraph social preview."
+                  className={`overflow-hidden border p-4 transition-transform duration-200 hover:-translate-y-0.5 focus:outline-none focus:ring-2 ${palette.border} ${theme.radiusClass}`}
+                  style={{ backgroundColor: qrBgColor }}
+                >
+                  {qrPngUrl ? (
+                    <img
+                      src={qrPngUrl}
+                      alt={`QR code linking to ${siteShareUrl}`}
+                      className={`${isForcedMobile ? 'h-44 w-44' : 'h-48 w-48 sm:h-52 sm:w-52'} object-contain`}
+                    />
+                  ) : (
+                    <div
+                      className={`flex ${isForcedMobile ? 'h-44 w-44' : 'h-48 w-48 sm:h-52 sm:w-52'} items-center justify-center`}
+                    >
+                      <QrCode className={`h-10 w-10 ${palette.textSecondary}`} aria-hidden="true" />
+                    </div>
+                  )}
+                </div>
+
+                {/* Hover OpenGraph Social Preview Popup */}
+                <AnimatePresence>
+                  {!isForcedMobile && qrHoverOpen && (
+                    <motion.div
+                      role="dialog"
+                      aria-label="OpenGraph Social Preview"
+                      initial={{
+                        opacity: 0,
+                        y: qrHoverVertical === 'above' ? 8 : -8,
+                        scale: 0.96,
+                      }}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={{
+                        opacity: 0,
+                        y: qrHoverVertical === 'above' ? 8 : -8,
+                        scale: 0.96,
+                      }}
+                      transition={{ duration: 0.16, ease: 'easeOut' }}
+                      onMouseEnter={clearQrHoverTimer}
+                      onMouseLeave={scheduleCloseQrHover}
+                      className={`hidden sm:block absolute left-1/2 -translate-x-1/2 z-50 w-[min(92vw,500px)] text-left ${
+                        qrHoverVertical === 'above' ? 'bottom-full pb-3' : 'top-full pt-3'
+                      }`}
+                    >
+                      <div
+                        className={`overflow-hidden ${theme.cardBorderWidthClass} p-5 shadow-2xl ${palette.surface} ${palette.border} ${theme.radiusClass}`}
+                      >
+                        <div className="flex items-center justify-between gap-3">
+                          <div>
+                            <h3 className={`text-sm font-semibold ${palette.textPrimary}`}>
+                              OpenGraph Social Preview
+                            </h3>
+                            <p className={`text-[11px] ${palette.textSecondary}`}>
+                              How your link renders when shared on YouTube, X, Threads, and iMessage
+                            </p>
+                          </div>
+                          {isOwner && (
+                            <span className={`font-mono text-[11px] tabular-nums shrink-0 ${palette.textSecondary}`}>
+                              {state.analytics.qrScans.toLocaleString()} QR scans
+                            </span>
+                          )}
+                        </div>
+
+                        <div
+                          className={`mt-3 overflow-hidden border ${palette.surfaceSubtle} ${palette.border} ${theme.radiusClass}`}
+                        >
+                          <div className="grid grid-cols-12">
+                            <div className="col-span-5 overflow-hidden">
+                              <img
+                                src={featuredOgThumb}
+                                alt="Social share preview card"
+                                referrerPolicy="no-referrer"
+                                className="h-full w-full object-cover"
+                              />
+                            </div>
+                            <div className="col-span-7 p-3.5 flex flex-col justify-between">
+                              <div>
+                                <p className={`truncate font-mono text-[10px] ${palette.textSecondary}`}>
+                                  {siteHostDisplay}
+                                </p>
+                                <h4 className={`mt-1 line-clamp-2 text-xs font-semibold ${palette.textPrimary}`}>
+                                  {state.seo.title}
+                                </h4>
+                                <p className={`mt-1 line-clamp-2 text-[11px] leading-relaxed ${palette.textSecondary}`}>
+                                  {state.seo.description}
+                                </p>
+                              </div>
+                              <div className={`mt-2.5 flex items-center gap-1 text-[11px] font-medium ${palette.accentText}`}>
+                                <span>{state.seo.ogSiteName}</span>
+                                <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
+
+              <h2
+                className={`mt-5 text-lg font-semibold ${theme.displayFontClass} ${palette.textPrimary}`}
+              >
+                {state.profile.name}
+              </h2>
+              <p className={`mt-1 text-xs ${palette.textSecondary}`}>
+                {state.profile.handle} · Scan to open Bio Hub
+              </p>
+
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={handleDownloadQrPng}
+                  className={`inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium transition-transform duration-150 active:scale-[0.98] ${theme.radiusClass} ${palette.accentBg} ${palette.accentSolidText}`}
+                >
+                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Download PNG</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadQrSvg}
+                  className={`inline-flex items-center justify-center gap-2 border px-4 py-2 text-xs font-medium transition-colors ${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
+                >
+                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Download SVG</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* End-of-Page Website Link Copy Option */}
+          <div
+            className={`flex flex-wrap items-center justify-between gap-3 border px-4 py-3.5 sm:px-5 ${palette.surface} ${palette.border} ${theme.radiusClass}`}
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-2.5">
+              <Link2 className={`h-4 w-4 shrink-0 ${palette.accentText}`} aria-hidden="true" />
+              <div className="min-w-0">
+                <p className={`text-[11px] font-medium ${palette.textSecondary}`}>
+                  Website Link
+                </p>
+                <p className={`truncate font-mono text-xs ${palette.textPrimary}`}>
+                  {siteShareUrl}
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleCopyWebsiteLink}
+              className={`inline-flex items-center gap-1.5 border px-3.5 py-2 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
+            >
+              {copiedWebsiteLink ? (
+                <>
+                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Copied Link</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Copy Link</span>
+                </>
+              )}
+            </button>
+          </div>
+        </section>
       </div>
-    </div>
+      </motion.div>
+    </>
   );
 }

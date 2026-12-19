@@ -9,10 +9,13 @@ import { createServer as createViteServer } from 'vite';
 import { SEED_PORTFOLIO_STATE } from './src/data/seedPortfolio.ts';
 import {
   DeviceViewport,
+  ThemeId,
   type LiveSocialMetricsSnapshot,
   type LiveSocialPlatformMetric,
+  type PortfolioLink,
   type PortfolioState,
   type PublicPortfolioPayload,
+  type SocialAccount,
 } from './src/types/portfolio.ts';
 import {
   recordLinkClick,
@@ -21,16 +24,24 @@ import {
   resetAnalyticsCounters,
 } from './src/utils/analytics.ts';
 import {
+  escapeHtml,
   isPrivateOrLoopbackIp,
   parseExtractedPageMetadata,
+  sanitizeHrefUrl,
+  sanitizeSafeAssetUrl,
   validateExternalDropUrl,
 } from './src/utils/linkExtractor.ts';
+import {
+  createSignedOAuthState,
+  verifySignedOAuthState,
+} from './src/utils/oauthState.ts';
 import {
   parseFacebookPageHtml,
   parseInstagramProfileHtml,
   parseThreadsProfileHtml,
   parseYoutubeAboutHtml,
   parseYoutubeRssCommunityPosts,
+  type ParsedSocialSummary,
 } from './src/utils/socialSync.ts';
 import {
   applyYoutubeSyncToState,
@@ -41,12 +52,32 @@ import {
   parseYoutubeRssEntries,
   type ParsedYoutubeItem,
 } from './src/utils/youtubeFeed.ts';
+import {
+  buildInstagramAuthorizeUrl,
+  exchangeInstagramCodeForToken,
+  fetchInstagramGraphProfile,
+  type InstagramGraphProfileData,
+} from './src/utils/instagramGraph.ts';
 
 interface StoredDatabase {
   portfolio: PortfolioState;
   ownerAuth: {
     passcodeHash: string | null;
     salt: string | null;
+  };
+  instagramAuth?: {
+    accessToken?: string;
+    userId?: string;
+    username?: string;
+    connectedAt?: string;
+    tokenType?: 'oauth' | 'manual' | 'env';
+  };
+  instagramManualOverride?: {
+    followersCount: number;
+    followersText?: string;
+    mediaCount?: number;
+    username?: string;
+    updatedAt: string;
   };
 }
 
@@ -131,12 +162,15 @@ function loadDatabase(): StoredDatabase {
                 ? parsed.portfolio.insightsConfig.feedbackSubmissions
                 : [],
               liveSocialMetrics: parsed.portfolio.insightsConfig?.liveSocialMetrics,
+              instagramGraphConfig: parsed.portfolio.insightsConfig?.instagramGraphConfig,
             },
           },
           ownerAuth: {
             passcodeHash: parsed.ownerAuth?.passcodeHash ?? null,
             salt: parsed.ownerAuth?.salt ?? null,
           },
+          instagramAuth: parsed.instagramAuth ?? undefined,
+          instagramManualOverride: parsed.instagramManualOverride ?? undefined,
         };
       }
     }
@@ -149,6 +183,14 @@ function loadDatabase(): StoredDatabase {
     ownerAuth: {
       passcodeHash: null,
       salt: null,
+    },
+    instagramAuth: undefined,
+    instagramManualOverride: {
+      followersCount: 3800,
+      followersText: '3.8K+ followers',
+      mediaCount: 449,
+      username: 'its_cocothebirb',
+      updatedAt: '2026-12-12T08:45:00.000Z',
     },
   };
 }
@@ -210,6 +252,7 @@ function toPublicPayload(portfolio: PortfolioState): PublicPortfolioPayload {
     version: portfolio.version,
     theme: portfolio.theme,
     darkMode: portfolio.darkMode,
+    qrColorStyle: portfolio.qrColorStyle === 'classic' ? 'classic' : 'theme',
     profile: portfolio.profile,
     links: portfolio.links.map(({ clicks: _c, ...rest }) => rest),
     socials: portfolio.socials.map(({ clicks: _c, ...rest }) => rest),
@@ -227,32 +270,125 @@ function extractBearerToken(req: express.Request): string | undefined {
   return header.slice(7).trim();
 }
 
-async function fetchSafeExternalPage(urlStr: string): Promise<{
-  html: string;
-  oembed: { title?: string; author_name?: string; thumbnail_url?: string } | null;
-}> {
-  const parsed = new URL(urlStr);
+const SAFE_YOUTUBE_CHANNEL_RE = /^UC[A-Za-z0-9_-]{20,24}$/;
+const SAFE_YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function safeJsonForScript(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026');
+}
+
+function createSlidingRateLimiter(maxHits: number, windowMs: number) {
+  const hitsByIp = new Map<string, number[]>();
+  return (ip: string): boolean => {
+    const now = Date.now();
+    const cutoff = now - windowMs;
+    const recent = (hitsByIp.get(ip) ?? []).filter((ts) => ts > cutoff);
+    if (recent.length >= maxHits) {
+      hitsByIp.set(ip, recent);
+      return false;
+    }
+    recent.push(now);
+    hitsByIp.set(ip, recent);
+    if (hitsByIp.size > 1000) {
+      for (const [key, list] of hitsByIp.entries()) {
+        if (!list.some((ts) => ts > cutoff)) {
+          hitsByIp.delete(key);
+        }
+      }
+    }
+    return true;
+  };
+}
+
+async function assertSafeOutboundUrl(rawUrl: string): Promise<URL> {
+  const urlCheck = validateExternalDropUrl(rawUrl);
+  if (!urlCheck.valid) {
+    throw new Error(urlCheck.error || 'Blocked invalid URL.');
+  }
+  const parsed = new URL(urlCheck.normalizedUrl);
   const lookupResults = await dns.lookup(parsed.hostname, { all: true });
+  if (!lookupResults.length) {
+    throw new Error('Blocked unresolved hostname.');
+  }
   for (const entry of lookupResults) {
     if (isPrivateOrLoopbackIp(entry.address)) {
       throw new Error('Blocked private or loopback address.');
     }
   }
+  return parsed;
+}
+
+async function safeFetchTextWithRedirects(
+  initialUrl: string,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+  maxBytes: number,
+  maxRedirects = 5,
+): Promise<{ ok: boolean; status: number; text: string }> {
+  let currentUrl = initialUrl;
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const validatedUrl = await assertSafeOutboundUrl(currentUrl);
+    const res = await fetch(validatedUrl.toString(), {
+      signal,
+      redirect: 'manual',
+      headers,
+    });
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (!location) {
+        throw new Error('Blocked redirect without Location header.');
+      }
+      if (hop === maxRedirects) {
+        throw new Error('Blocked excessive redirects.');
+      }
+      currentUrl = new URL(location, validatedUrl).toString();
+      continue;
+    }
+
+    const rawText = await res.text();
+    return {
+      ok: res.ok,
+      status: res.status,
+      text: rawText.slice(0, maxBytes),
+    };
+  }
+
+  throw new Error('Blocked excessive redirects.');
+}
+
+async function fetchSafeExternalPage(urlStr: string): Promise<{
+  html: string;
+  oembed: { title?: string; author_name?: string; thumbnail_url?: string } | null;
+}> {
+  const validated = await assertSafeOutboundUrl(urlStr);
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
 
   try {
     let oembed: { title?: string; author_name?: string; thumbnail_url?: string } | null = null;
-    const host = parsed.hostname.toLowerCase();
-    if (host.includes('youtube.com') || host.includes('youtu.be')) {
+    const host = validated.hostname.toLowerCase();
+    if (
+      host === 'youtube.com' ||
+      host === 'www.youtube.com' ||
+      host === 'm.youtube.com' ||
+      host === 'youtu.be'
+    ) {
       try {
-        const oembedRes = await fetch(
-          `https://www.youtube.com/oembed?url=${encodeURIComponent(urlStr)}&format=json`,
-          { signal: controller.signal },
+        const oembedRes = await safeFetchTextWithRedirects(
+          `https://www.youtube.com/oembed?url=${encodeURIComponent(validated.toString())}&format=json`,
+          { Accept: 'application/json' },
+          controller.signal,
+          65_536,
         );
         if (oembedRes.ok) {
-          oembed = (await oembedRes.json()) as {
+          oembed = JSON.parse(oembedRes.text) as {
             title?: string;
             author_name?: string;
             thumbnail_url?: string;
@@ -263,33 +399,19 @@ async function fetchSafeExternalPage(urlStr: string): Promise<{
       }
     }
 
-    const res = await fetch(urlStr, {
-      signal: controller.signal,
-      redirect: 'follow',
-      headers: {
+    const pageRes = await safeFetchTextWithRedirects(
+      validated.toString(),
+      {
         'User-Agent':
           'Mozilla/5.0 (compatible; FolioLinkExtractor/1.0; +https://foliolink.app)',
         Accept: 'text/html,application/xhtml+xml',
       },
-    });
+      controller.signal,
+      512_000,
+    );
 
-    // Re-check final redirected hostname
-    if (res.url) {
-      const finalUrl = new URL(res.url);
-      if (finalUrl.protocol !== 'http:' && finalUrl.protocol !== 'https:') {
-        throw new Error('Blocked non-HTTP redirect.');
-      }
-      const finalDns = await dns.lookup(finalUrl.hostname, { all: true });
-      for (const entry of finalDns) {
-        if (isPrivateOrLoopbackIp(entry.address)) {
-          throw new Error('Blocked redirect to private address.');
-        }
-      }
-    }
-
-    const rawText = await res.text();
     return {
-      html: rawText.slice(0, 512_000),
+      html: pageRes.text,
       oembed,
     };
   } finally {
@@ -301,18 +423,6 @@ async function fetchSafeSocialText(
   urlStr: string,
   mode: 'browser' | 'crawler' = 'browser',
 ): Promise<string> {
-  const urlCheck = validateExternalDropUrl(urlStr);
-  if (!urlCheck.valid) {
-    throw new Error(urlCheck.error || 'Blocked invalid URL');
-  }
-  const parsed = new URL(urlCheck.normalizedUrl);
-  const lookupResults = await dns.lookup(parsed.hostname, { all: true });
-  for (const entry of lookupResults) {
-    if (isPrivateOrLoopbackIp(entry.address)) {
-      throw new Error('Blocked private or loopback address.');
-    }
-  }
-
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
   try {
@@ -330,24 +440,13 @@ async function fetchSafeSocialText(
             Accept: 'text/html,application/xhtml+xml,application/xml',
           };
 
-    const res = await fetch(urlCheck.normalizedUrl, {
-      signal: controller.signal,
-      redirect: 'follow',
+    const res = await safeFetchTextWithRedirects(
+      urlStr,
       headers,
-    });
-    if (res.url) {
-      const finalUrl = new URL(res.url);
-      if (finalUrl.protocol !== 'http:' && finalUrl.protocol !== 'https:') {
-        throw new Error('Blocked non-HTTP redirect.');
-      }
-      const finalDns = await dns.lookup(finalUrl.hostname, { all: true });
-      for (const entry of finalDns) {
-        if (isPrivateOrLoopbackIp(entry.address)) {
-          throw new Error('Blocked redirect to private address.');
-        }
-      }
-    }
-    return (await res.text()).slice(0, 1_500_000);
+      controller.signal,
+      1_500_000,
+    );
+    return res.text;
   } finally {
     clearTimeout(timer);
   }
@@ -357,13 +456,17 @@ async function startServer() {
   let db = loadDatabase();
   let syncInFlight: Promise<{ updated: boolean; shortsCount: number; hasVideo: boolean }> | null = null;
   let socialSyncInFlight: Promise<LiveSocialMetricsSnapshot> | null = null;
+  const consumedOAuthStates = new Map<string, number>();
 
   async function syncCocoYoutubeFeed(force = false): Promise<{
     updated: boolean;
     shortsCount: number;
     hasVideo: boolean;
   }> {
-    const channelId = db.portfolio.youtubeSync?.channelId || COCO_YOUTUBE_CHANNEL_ID;
+    const rawChannelId = db.portfolio.youtubeSync?.channelId || COCO_YOUTUBE_CHANNEL_ID;
+    const channelId = SAFE_YOUTUBE_CHANNEL_RE.test(rawChannelId)
+      ? rawChannelId
+      : COCO_YOUTUBE_CHANNEL_ID;
     if (!force && !isWeeklySyncDue(db.portfolio.youtubeSync?.lastSyncedAt)) {
       return { updated: false, shortsCount: 0, hasVideo: false };
     }
@@ -384,17 +487,19 @@ async function startServer() {
         const [rssRes, videosRes] = await Promise.allSettled([
           fetch(`https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`, {
             signal: controller.signal,
+            redirect: 'manual',
             headers: ytHeaders,
           }),
           fetch(`${COCO_YOUTUBE_HANDLE_URL}/videos`, {
             signal: controller.signal,
+            redirect: 'manual',
             headers: ytHeaders,
           }),
         ]);
 
         let rssEntries: ParsedYoutubeItem[] = [];
         if (rssRes.status === 'fulfilled' && rssRes.value.ok) {
-          const xml = await rssRes.value.text();
+          const xml = (await rssRes.value.text()).slice(0, 1_500_000);
           rssEntries = parseYoutubeRssEntries(xml);
         }
 
@@ -403,14 +508,14 @@ async function startServer() {
           rssEntries.find((item) => !item.isShort) ?? null;
 
         if (!latestVideo && videosRes.status === 'fulfilled' && videosRes.value.ok) {
-          const videosHtml = await videosRes.value.text();
+          const videosHtml = (await videosRes.value.text()).slice(0, 1_500_000);
           const videoIds = extractVideoIdsFromHtml(videosHtml);
-          const topVideoId = videoIds[0];
+          const topVideoId = videoIds.find((id) => SAFE_YOUTUBE_VIDEO_ID_RE.test(id));
           if (topVideoId) {
             try {
               const oembedRes = await fetch(
                 `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${topVideoId}`)}&format=json`,
-                { signal: controller.signal },
+                { signal: controller.signal, redirect: 'manual' },
               );
               if (oembedRes.ok) {
                 const oembedData = (await oembedRes.json()) as {
@@ -422,7 +527,7 @@ async function startServer() {
                   title: oembedData.title || 'Latest Coco the Birb Video',
                   url: `https://www.youtube.com/watch?v=${topVideoId}`,
                   thumbnail:
-                    oembedData.thumbnail_url ||
+                    (oembedData.thumbnail_url && sanitizeSafeAssetUrl(oembedData.thumbnail_url)) ||
                     `https://i.ytimg.com/vi/${topVideoId}/hqdefault.jpg`,
                   publishedAt: new Date().toISOString(),
                   isShort: false,
@@ -480,6 +585,12 @@ async function startServer() {
 
   async function syncLiveSocialMetrics(force = false): Promise<LiveSocialMetricsSnapshot> {
     const existing = db.portfolio.insightsConfig?.liveSocialMetrics;
+    const cachedIg = existing?.platforms?.find((p) => p.id === 'instagram');
+    const hasStaleInstagramOverride = Boolean(
+      db.instagramManualOverride &&
+        (cachedIg?.followers !== db.instagramManualOverride.followersCount ||
+          cachedIg?.status !== 'live'),
+    );
     const hasMissingPublicSite = Boolean(
       existing?.platforms?.some(
         (p) => p.id !== 'instagram' && p.status === 'unavailable',
@@ -487,6 +598,7 @@ async function startServer() {
     );
     const isFresh =
       !hasMissingPublicSite &&
+      !hasStaleInstagramOverride &&
       existing?.lastFetchedAt &&
       Date.now() - Date.parse(existing.lastFetchedAt) < 15 * 60 * 1000;
     if (!force && existing && isFresh && existing.platforms.length > 0) {
@@ -534,8 +646,76 @@ async function startServer() {
         thRes.status === 'fulfilled' ? parseThreadsProfileHtml(thRes.value) : null;
       const fbStats =
         fbRes.status === 'fulfilled' ? parseFacebookPageHtml(fbRes.value) : null;
-      const igStats =
-        igRes.status === 'fulfilled' ? parseInstagramProfileHtml(igRes.value) : null;
+
+      // Check for Instagram Graph API connection
+      const igToken = (
+        process.env.INSTAGRAM_ACCESS_TOKEN ||
+        db.instagramAuth?.accessToken ||
+        ''
+      ).trim();
+      const igUserId = (
+        process.env.INSTAGRAM_USER_ID ||
+        db.instagramAuth?.userId ||
+        'me'
+      ).trim();
+
+      let igStats: ParsedSocialSummary | null = null;
+      let igGraphProfile: InstagramGraphProfileData | null = null;
+
+      if (igToken) {
+        try {
+          igGraphProfile = await fetchInstagramGraphProfile(igToken, igUserId);
+          igStats = {
+            followers: igGraphProfile.followersCount,
+            followersText:
+              igGraphProfile.followersCount !== null
+                ? `${igGraphProfile.followersCount.toLocaleString()} followers`
+                : undefined,
+            secondaryStatLabel:
+              igGraphProfile.mediaCount !== null
+                ? `${igGraphProfile.mediaCount.toLocaleString()} posts`
+                : 'Live from Instagram Graph API',
+            status: 'live',
+            statusNote: 'Live from Instagram Graph API',
+          };
+          if (
+            igGraphProfile.username &&
+            (!db.instagramAuth?.username || db.instagramAuth.username !== igGraphProfile.username)
+          ) {
+            db = {
+              ...db,
+              instagramAuth: {
+                ...(db.instagramAuth || {}),
+                username: igGraphProfile.username,
+                userId: igGraphProfile.id || db.instagramAuth?.userId,
+              },
+            };
+          }
+        } catch (err) {
+          console.warn('Instagram Graph API sync notice:', err instanceof Error ? err.message : err);
+        }
+      }
+
+      if (!igStats && db.instagramManualOverride) {
+        const override = db.instagramManualOverride;
+        igStats = {
+          followers: override.followersCount,
+          followersText:
+            override.followersText ||
+            `${override.followersCount.toLocaleString()} followers`,
+          secondaryStatLabel:
+            override.mediaCount !== undefined
+              ? `${override.mediaCount.toLocaleString()} posts`
+              : 'Manually updated',
+          status: 'live',
+          statusNote: 'Saved public Instagram snapshot',
+        };
+      }
+
+      if (!igStats) {
+        igStats =
+          igRes.status === 'fulfilled' ? parseInstagramProfileHtml(igRes.value) : null;
+      }
 
       const platforms: LiveSocialPlatformMetric[] = [
         {
@@ -584,7 +764,11 @@ async function startServer() {
           id: 'instagram',
           platform: 'instagram',
           label: 'Instagram',
-          handle: igAcc?.handle || '@its_cocothebirb',
+          handle: db.instagramAuth?.username
+            ? `@${db.instagramAuth.username}`
+            : db.instagramManualOverride?.username
+              ? `@${db.instagramManualOverride.username.replace(/^@+/, '')}`
+              : (igAcc?.handle || '@its_cocothebirb'),
           profileUrl: igUrl,
           followers: igStats?.followers ?? null,
           followersText: igStats?.followersText,
@@ -592,7 +776,7 @@ async function startServer() {
           status: igStats?.status ?? 'login_required',
           statusNote:
             igStats?.statusNote ??
-            'Instagram requires login to read public follower metrics',
+            'Instagram requires login or Graph API connection to read live follower metrics',
           fetchedAt: nowIso,
         },
       ];
@@ -619,6 +803,32 @@ async function startServer() {
           ? [...currConfig.completedChecklistIds, 'setup-connect-socials']
           : currConfig.completedChecklistIds;
 
+      const isIgGraphConnected = Boolean(igToken && igStats?.status === 'live');
+      const hasManualOverride = Boolean(!igToken && db.instagramManualOverride);
+      const igGraphConfig = {
+        connected: isIgGraphConnected || hasManualOverride,
+        username:
+          db.instagramAuth?.username ||
+          igGraphProfile?.username ||
+          db.instagramManualOverride?.username,
+        userId: db.instagramAuth?.userId || igGraphProfile?.id,
+        followersCount: igStats?.followers ?? undefined,
+        mediaCount:
+          igGraphProfile?.mediaCount ?? db.instagramManualOverride?.mediaCount,
+        connectedAt:
+          db.instagramAuth?.connectedAt ||
+          db.instagramManualOverride?.updatedAt ||
+          (isIgGraphConnected ? nowIso : undefined),
+        tokenType: hasManualOverride
+          ? ('manual_count' as const)
+          : db.instagramAuth?.tokenType ||
+            (process.env.INSTAGRAM_ACCESS_TOKEN
+              ? ('env' as const)
+              : ('oauth' as const)),
+        manualFollowersCount: db.instagramManualOverride?.followersCount,
+        manualMediaCount: db.instagramManualOverride?.mediaCount,
+      };
+
       db = {
         ...db,
         portfolio: {
@@ -629,6 +839,7 @@ async function startServer() {
             connectedSocialIds: nextConnected,
             completedChecklistIds: nextChecklist,
             liveSocialMetrics: snapshot,
+            instagramGraphConfig: igGraphConfig,
           },
         },
       };
@@ -645,7 +856,16 @@ async function startServer() {
   void syncLiveSocialMetrics(false).catch(() => {});
 
   const app = express();
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
   app.use(express.json({ limit: '1mb' }));
+
+  const checkAuthRateLimit = createSlidingRateLimiter(25, 10 * 60 * 1000);
+  const checkSubscribeRateLimit = createSlidingRateLimiter(30, 10 * 60 * 1000);
 
   const requireOwner: express.RequestHandler = (req, res, next) => {
     const token = extractBearerToken(req);
@@ -669,6 +889,11 @@ async function startServer() {
 
   // First-run owner passcode claim (only allowed when unset in env and not yet claimed)
   app.post('/api/owner/claim', (req, res) => {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    if (!checkAuthRateLimit(clientIp)) {
+      res.status(429).json({ error: 'Too many attempts. Please wait a few minutes and try again.' });
+      return;
+    }
     const envPasscode = (process.env.OWNER_PASSCODE || '').trim();
     if (envPasscode || db.ownerAuth.passcodeHash) {
       res.status(409).json({ error: 'Owner passcode has already been configured.' });
@@ -691,6 +916,12 @@ async function startServer() {
 
   // Owner sign-in
   app.post('/api/owner/login', (req, res) => {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    if (!checkAuthRateLimit(clientIp)) {
+      res.status(429).json({ error: 'Too many sign-in attempts. Please wait a few minutes and try again.' });
+      return;
+    }
+
     const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
     if (!passcode) {
       res.status(400).json({ error: 'Enter your owner password.' });
@@ -710,7 +941,9 @@ async function startServer() {
     }
 
     if (!db.ownerAuth.passcodeHash || !db.ownerAuth.salt) {
-      res.status(400).json({ error: 'No owner password claimed yet.' });
+      res.status(409).json({
+        error: 'No owner password claimed yet. Use Claim Owner Studio to set your password.',
+      });
       return;
     }
 
@@ -814,32 +1047,616 @@ async function startServer() {
     }
   });
 
-  // Update portfolio configuration (Owner-only)
+  // Construct Instagram OAuth authorization URL (Owner-only, signed single-use state)
+  app.get('/api/auth/instagram/url', requireOwner, (req, res) => {
+    const rawAppUrl =
+      process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
+    const cleanAppUrl = rawAppUrl.replace(/\/+$/, '');
+    const redirectUri = `${cleanAppUrl}/auth/instagram/callback`;
+    const appId = (
+      process.env.INSTAGRAM_APP_ID ||
+      process.env.INSTAGRAM_CLIENT_ID ||
+      ''
+    ).trim();
+
+    if (!appId) {
+      res.json({
+        url: '',
+        redirectUri,
+        configured: false,
+        error:
+          'INSTAGRAM_APP_ID environment variable is not configured. You can also connect instantly by entering a Graph API Access Token.',
+      });
+      return;
+    }
+
+    const oauthState = createSignedOAuthState(SESSION_SECRET);
+    const authUrl = buildInstagramAuthorizeUrl(appId, redirectUri, oauthState);
+    res.json({
+      url: authUrl,
+      redirectUri,
+      configured: true,
+    });
+  });
+
+  // OAuth popup callback handler with HTML escaping, signed state validation & strict postMessage origin
+  const instagramCallbackHandler: express.RequestHandler = async (req, res) => {
+    const code = typeof req.query?.code === 'string' ? req.query.code.trim() : '';
+    const stateParam = typeof req.query?.state === 'string' ? req.query.state.trim() : '';
+    const error = typeof req.query?.error === 'string' ? req.query.error : undefined;
+    const errorDescription =
+      typeof req.query?.error_description === 'string'
+        ? req.query.error_description
+        : undefined;
+
+    if (error || !code) {
+      const errNote = errorDescription || error || 'Authorization code not provided';
+      res.status(400).send(`<!DOCTYPE html>
+<html>
+  <head><meta charset="utf-8" /><title>Instagram Connection Failed</title></head>
+  <body style="font-family: sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; background: #0b0f09; color: #f87171;">
+    <div style="text-align: center; max-width: 440px; padding: 24px;">
+      <h2>Instagram Connection Failed</h2>
+      <p style="color: #9ca3af; font-size: 14px;">${escapeHtml(errNote)}</p>
+      <button id="close-btn" type="button" style="margin-top: 16px; padding: 8px 16px; background: #27272a; color: white; border: none; border-radius: 6px; cursor: pointer;">Close Window</button>
+    </div>
+    <script>
+      document.getElementById('close-btn')?.addEventListener('click', function () { window.close(); });
+      if (window.opener) {
+        window.opener.postMessage({ type: 'OAUTH_AUTH_ERROR', error: ${safeJsonForScript(errNote)} }, window.location.origin);
+      }
+    </script>
+  </body>
+</html>`);
+      return;
+    }
+
+    if (!verifySignedOAuthState(stateParam, SESSION_SECRET, consumedOAuthStates)) {
+      const stateErr = 'Invalid or expired OAuth state parameter. Please restart the connection from Owner Insights.';
+      res.status(403).send(`<!DOCTYPE html>
+<html>
+  <head><meta charset="utf-8" /><title>Instagram Connection Blocked</title></head>
+  <body style="font-family: sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; background: #0b0f09; color: #f87171;">
+    <div style="text-align: center; max-width: 440px; padding: 24px;">
+      <h2>Instagram Connection Blocked</h2>
+      <p style="color: #9ca3af; font-size: 14px;">${escapeHtml(stateErr)}</p>
+      <button id="close-btn" type="button" style="margin-top: 16px; padding: 8px 16px; background: #27272a; color: white; border: none; border-radius: 6px; cursor: pointer;">Close Window</button>
+    </div>
+    <script>
+      document.getElementById('close-btn')?.addEventListener('click', function () { window.close(); });
+      if (window.opener) {
+        window.opener.postMessage({ type: 'OAUTH_AUTH_ERROR', error: ${safeJsonForScript(stateErr)} }, window.location.origin);
+      }
+    </script>
+  </body>
+</html>`);
+      return;
+    }
+
+    const rawAppUrl =
+      process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
+    const cleanAppUrl = rawAppUrl.replace(/\/+$/, '');
+    const redirectUri = `${cleanAppUrl}/auth/instagram/callback`;
+    const appId = (
+      process.env.INSTAGRAM_APP_ID ||
+      process.env.INSTAGRAM_CLIENT_ID ||
+      ''
+    ).trim();
+    const appSecret = (
+      process.env.INSTAGRAM_APP_SECRET ||
+      process.env.INSTAGRAM_CLIENT_SECRET ||
+      ''
+    ).trim();
+
+    try {
+      const tokens = await exchangeInstagramCodeForToken(
+        code,
+        appId,
+        appSecret,
+        redirectUri,
+      );
+      const profile = await fetchInstagramGraphProfile(
+        tokens.accessToken,
+        tokens.userId || 'me',
+      );
+
+      db = {
+        ...db,
+        instagramAuth: {
+          accessToken: tokens.accessToken,
+          userId: tokens.userId || profile.id,
+          username: profile.username,
+          connectedAt: new Date().toISOString(),
+          tokenType: 'oauth',
+        },
+      };
+      saveDatabase(db);
+      void syncLiveSocialMetrics(true).catch(() => {});
+
+      res.send(`<!DOCTYPE html>
+<html>
+  <head><meta charset="utf-8" /><title>Instagram Connected</title></head>
+  <body style="font-family: sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; background: #0b0f09; color: #e5e7eb;">
+    <div style="text-align: center; max-width: 440px; padding: 24px;">
+      <h2 style="color: #4ade80;">Instagram Connected!</h2>
+      <p style="color: #9ca3af; font-size: 14px;">Successfully connected @${escapeHtml(profile.username)} with Instagram Graph API.</p>
+      <p style="color: #71717a; font-size: 12px;">This window will close automatically.</p>
+    </div>
+    <script>
+      if (window.opener) {
+        window.opener.postMessage({ type: 'OAUTH_AUTH_SUCCESS', provider: 'instagram', username: ${safeJsonForScript(profile.username)} }, window.location.origin);
+        setTimeout(function () { window.close(); }, 700);
+      } else {
+        window.location.href = '/';
+      }
+    </script>
+  </body>
+</html>`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unknown token exchange error';
+      res.status(400).send(`<!DOCTYPE html>
+<html>
+  <head><meta charset="utf-8" /><title>Instagram Connection Error</title></head>
+  <body style="font-family: sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; background: #0b0f09; color: #f87171;">
+    <div style="text-align: center; max-width: 440px; padding: 24px;">
+      <h2>Instagram Token Error</h2>
+      <p style="color: #9ca3af; font-size: 14px;">${escapeHtml(msg)}</p>
+      <button id="close-btn" type="button" style="margin-top: 16px; padding: 8px 16px; background: #27272a; color: white; border: none; border-radius: 6px; cursor: pointer;">Close Window</button>
+    </div>
+    <script>
+      document.getElementById('close-btn')?.addEventListener('click', function () { window.close(); });
+      if (window.opener) {
+        window.opener.postMessage({ type: 'OAUTH_AUTH_ERROR', error: ${safeJsonForScript(msg)} }, window.location.origin);
+      }
+    </script>
+  </body>
+</html>`);
+    }
+  };
+
+  app.get(
+    ['/auth/instagram/callback', '/auth/instagram/callback/'],
+    instagramCallbackHandler,
+  );
+  app.get(['/auth/callback', '/auth/callback/'], instagramCallbackHandler);
+
+  // Direct Instagram Graph API Token entry (Owner-only)
+  app.post('/api/instagram/token', requireOwner, async (req, res) => {
+    const rawToken =
+      typeof req.body?.accessToken === 'string'
+        ? req.body.accessToken.trim()
+        : '';
+    const userId =
+      typeof req.body?.userId === 'string' ? req.body.userId.trim() : 'me';
+
+    if (!rawToken) {
+      res.status(400).json({ error: 'Access token is required.' });
+      return;
+    }
+
+    try {
+      const profile = await fetchInstagramGraphProfile(rawToken, userId);
+
+      db = {
+        ...db,
+        instagramAuth: {
+          accessToken: rawToken,
+          userId: profile.id || userId,
+          username: profile.username,
+          connectedAt: new Date().toISOString(),
+          tokenType: 'manual',
+        },
+      };
+      saveDatabase(db);
+      const updatedSnapshot = await syncLiveSocialMetrics(true);
+
+      res.json({
+        ok: true,
+        profile,
+        liveSocialMetrics: updatedSnapshot,
+        insightsConfig: db.portfolio.insightsConfig,
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Invalid Instagram Graph API token.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  // Manual Instagram followers & posts editor (Owner-only)
+  app.post('/api/instagram/manual', requireOwner, async (req, res) => {
+    if (req.body?.clear === true) {
+      db = {
+        ...db,
+        instagramManualOverride: undefined,
+      };
+      saveDatabase(db);
+      const updatedSnapshot = await syncLiveSocialMetrics(true);
+      res.json({
+        ok: true,
+        cleared: true,
+        liveSocialMetrics: updatedSnapshot,
+        insightsConfig: db.portfolio.insightsConfig,
+      });
+      return;
+    }
+
+    const rawFollowers = req.body?.followersCount;
+    const followersNum =
+      typeof rawFollowers === 'number'
+        ? rawFollowers
+        : typeof rawFollowers === 'string' && rawFollowers.trim() !== ''
+          ? Number(rawFollowers.replace(/,/g, '').trim())
+          : NaN;
+
+    if (
+      !Number.isFinite(followersNum) ||
+      followersNum < 0 ||
+      followersNum > 1_000_000_000
+    ) {
+      res.status(400).json({
+        error: 'Enter a valid non-negative Instagram followers count.',
+      });
+      return;
+    }
+
+    const rawMedia = req.body?.mediaCount;
+    let mediaCount: number | undefined;
+    if (rawMedia !== undefined && rawMedia !== null && String(rawMedia).trim() !== '') {
+      const parsedMedia =
+        typeof rawMedia === 'number'
+          ? rawMedia
+          : Number(String(rawMedia).replace(/,/g, '').trim());
+      if (!Number.isFinite(parsedMedia) || parsedMedia < 0 || parsedMedia > 10_000_000) {
+        res.status(400).json({
+          error: 'Enter a valid non-negative Instagram posts count.',
+        });
+        return;
+      }
+      mediaCount = Math.round(parsedMedia);
+    }
+
+    const username =
+      typeof req.body?.username === 'string' && req.body.username.trim()
+        ? req.body.username.trim().replace(/^@+/, '')
+        : undefined;
+
+    db = {
+      ...db,
+      instagramManualOverride: {
+        followersCount: Math.round(followersNum),
+        mediaCount,
+        username,
+        updatedAt: new Date().toISOString(),
+      },
+    };
+    saveDatabase(db);
+    const updatedSnapshot = await syncLiveSocialMetrics(true);
+
+    res.json({
+      ok: true,
+      manualOverride: db.instagramManualOverride,
+      liveSocialMetrics: updatedSnapshot,
+      insightsConfig: db.portfolio.insightsConfig,
+    });
+  });
+
+  // Disconnect Instagram Graph API (Owner-only)
+  app.post('/api/instagram/disconnect', requireOwner, async (_req, res) => {
+    db = {
+      ...db,
+      instagramAuth: undefined,
+      instagramManualOverride: undefined,
+      portfolio: {
+        ...db.portfolio,
+        insightsConfig: {
+          ...(db.portfolio.insightsConfig || {
+            planStatus: 'free-unlimited',
+            connectedSocialIds: [],
+            completedChecklistIds: [],
+            feedbackSubmissions: [],
+          }),
+          instagramGraphConfig: {
+            connected: false,
+          },
+        },
+      },
+    };
+    saveDatabase(db);
+    const updated = await syncLiveSocialMetrics(true);
+    res.json({
+      ok: true,
+      liveSocialMetrics: updated,
+      insightsConfig: db.portfolio.insightsConfig,
+    });
+  });
+
+  // Instagram Graph API connection status endpoint (detailed config strictly for authenticated owner)
+  app.get('/api/instagram/status', (req, res) => {
+    const token = extractBearerToken(req);
+    const isAuthenticatedOwner = verifyOwnerToken(token);
+    const hasEnvToken = Boolean(
+      (process.env.INSTAGRAM_ACCESS_TOKEN || '').trim(),
+    );
+    const hasDbToken = Boolean(db.instagramAuth?.accessToken);
+    const hasManualOverride = Boolean(db.instagramManualOverride);
+    const isConnected = hasEnvToken || hasDbToken || hasManualOverride;
+
+    if (!isAuthenticatedOwner) {
+      res.json({
+        connected: isConnected,
+        isAuthenticatedOwner: false,
+      });
+      return;
+    }
+
+    const rawAppUrl =
+      process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
+    const cleanAppUrl = rawAppUrl.replace(/\/+$/, '');
+    const redirectUri = `${cleanAppUrl}/auth/instagram/callback`;
+    const sharedRedirectUri =
+      'https://ais-pre-ozxat5xzpu55hq26hk7hyd-867490999412.asia-northeast1.run.app/auth/instagram/callback';
+    const appId = (
+      process.env.INSTAGRAM_APP_ID ||
+      process.env.INSTAGRAM_CLIENT_ID ||
+      ''
+    ).trim();
+
+    const config = db.portfolio.insightsConfig?.instagramGraphConfig;
+
+    res.json({
+      connected: isConnected,
+      username:
+        config?.username ||
+        db.instagramAuth?.username ||
+        db.instagramManualOverride?.username ||
+        (hasEnvToken ? 'Configured via ENV' : undefined),
+      followersCount: config?.followersCount,
+      mediaCount: config?.mediaCount,
+      connectedAt:
+        config?.connectedAt ||
+        db.instagramAuth?.connectedAt ||
+        db.instagramManualOverride?.updatedAt,
+      tokenType: hasEnvToken
+        ? 'env'
+        : db.instagramAuth?.tokenType ||
+          (hasManualOverride ? 'manual_count' : 'none'),
+      manualOverride: db.instagramManualOverride ?? null,
+      appIdConfigured: Boolean(appId),
+      redirectUri,
+      sharedRedirectUri,
+      isAuthenticatedOwner: true,
+    });
+  });
+
+  // Update portfolio configuration (Owner-only, schema & URL sanitized)
   app.put('/api/owner/portfolio', requireOwner, (req, res) => {
     const incoming = req.body as Partial<PortfolioState> | undefined;
-    if (!incoming || typeof incoming !== 'object') {
+    if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
       res.status(400).json({ error: 'Invalid portfolio payload.' });
       return;
     }
+
+    const nextTheme =
+      typeof incoming.theme === 'string' &&
+      Object.values(ThemeId).includes(incoming.theme as ThemeId)
+        ? (incoming.theme as ThemeId)
+        : db.portfolio.theme;
+
+    const rawProfile =
+      incoming.profile && typeof incoming.profile === 'object' && !Array.isArray(incoming.profile)
+        ? incoming.profile
+        : db.portfolio.profile;
+
+    const cleanProfile = {
+      name:
+        typeof rawProfile.name === 'string'
+          ? rawProfile.name.slice(0, 120)
+          : db.portfolio.profile.name,
+      handle:
+        typeof rawProfile.handle === 'string'
+          ? rawProfile.handle.slice(0, 80)
+          : db.portfolio.profile.handle,
+      role:
+        typeof rawProfile.role === 'string'
+          ? rawProfile.role.slice(0, 140)
+          : db.portfolio.profile.role,
+      location:
+        typeof rawProfile.location === 'string'
+          ? rawProfile.location.slice(0, 140)
+          : db.portfolio.profile.location,
+      availability:
+        typeof rawProfile.availability === 'string'
+          ? rawProfile.availability.slice(0, 140)
+          : db.portfolio.profile.availability,
+      bio:
+        typeof rawProfile.bio === 'string'
+          ? rawProfile.bio.slice(0, 600)
+          : db.portfolio.profile.bio,
+      avatarUrl:
+        typeof rawProfile.avatarUrl === 'string'
+          ? sanitizeSafeAssetUrl(rawProfile.avatarUrl) ?? db.portfolio.profile.avatarUrl
+          : db.portfolio.profile.avatarUrl,
+      contactEmail:
+        typeof rawProfile.contactEmail === 'string'
+          ? rawProfile.contactEmail.trim().slice(0, 254)
+          : db.portfolio.profile.contactEmail,
+      primaryCtaLabel:
+        typeof rawProfile.primaryCtaLabel === 'string'
+          ? rawProfile.primaryCtaLabel.slice(0, 80)
+          : db.portfolio.profile.primaryCtaLabel,
+      primaryCtaUrl:
+        typeof rawProfile.primaryCtaUrl === 'string'
+          ? sanitizeHrefUrl(rawProfile.primaryCtaUrl) ?? db.portfolio.profile.primaryCtaUrl
+          : db.portfolio.profile.primaryCtaUrl,
+    };
+
+    const nextLinks: PortfolioLink[] = Array.isArray(incoming.links)
+      ? incoming.links.slice(0, 100).flatMap((item): PortfolioLink[] => {
+          if (!item || typeof item !== 'object') return [];
+          if (typeof item.id !== 'string' || typeof item.title !== 'string') {
+            return [];
+          }
+          const existingLink = db.portfolio.links.find((l) => l.id === item.id);
+          const safeUrl = sanitizeHrefUrl(String(item.url ?? '')) ?? existingLink?.url;
+          if (!safeUrl) {
+            return [];
+          }
+          const safeThumb =
+            typeof item.thumbnail === 'string' && item.thumbnail.trim()
+              ? sanitizeSafeAssetUrl(item.thumbnail) ?? existingLink?.thumbnail
+              : undefined;
+          return [
+            {
+              id: item.id.slice(0, 120),
+              title: item.title.slice(0, 200),
+              subtitle: typeof item.subtitle === 'string' ? item.subtitle.slice(0, 400) : '',
+              url: safeUrl,
+              category: item.category,
+              featured: Boolean(item.featured),
+              thumbnail: safeThumb,
+              year: typeof item.year === 'string' ? item.year.slice(0, 16) : undefined,
+              metricLabel:
+                typeof item.metricLabel === 'string' ? item.metricLabel.slice(0, 100) : undefined,
+              isProtected: Boolean(item.isProtected),
+              sourceTag: item.sourceTag,
+              clicks:
+                typeof item.clicks === 'number' && Number.isFinite(item.clicks) && item.clicks >= 0
+                  ? Math.round(item.clicks)
+                  : 0,
+              visible: item.visible !== false,
+            },
+          ];
+        })
+      : db.portfolio.links;
+
+    const nextSocials: SocialAccount[] = Array.isArray(incoming.socials)
+      ? incoming.socials.slice(0, 25).flatMap((item): SocialAccount[] => {
+          if (!item || typeof item !== 'object') return [];
+          if (typeof item.id !== 'string' || typeof item.label !== 'string') {
+            return [];
+          }
+          const existingSocial = db.portfolio.socials.find((s) => s.id === item.id);
+          const safeUrl = sanitizeHrefUrl(String(item.url ?? '')) ?? existingSocial?.url;
+          if (!safeUrl) {
+            return [];
+          }
+          return [
+            {
+              id: item.id.slice(0, 80),
+              platform: item.platform,
+              label: item.label.slice(0, 60),
+              handle: typeof item.handle === 'string' ? item.handle.slice(0, 100) : '',
+              url: safeUrl,
+              enabled: Boolean(item.enabled),
+              clicks:
+                typeof item.clicks === 'number' && Number.isFinite(item.clicks) && item.clicks >= 0
+                  ? Math.round(item.clicks)
+                  : 0,
+            },
+          ];
+        })
+      : db.portfolio.socials;
+
+    const cleanCustomDomain =
+      incoming.customDomain &&
+      typeof incoming.customDomain === 'object' &&
+      !Array.isArray(incoming.customDomain)
+        ? {
+            ...db.portfolio.customDomain,
+            slug:
+              typeof incoming.customDomain.slug === 'string' && incoming.customDomain.slug.trim()
+                ? incoming.customDomain.slug.trim().slice(0, 80)
+                : db.portfolio.customDomain.slug,
+          }
+        : db.portfolio.customDomain;
+
+    const cleanSecurity =
+      incoming.security && typeof incoming.security === 'object' && !Array.isArray(incoming.security)
+        ? {
+            fullSiteLocked: Boolean(incoming.security.fullSiteLocked),
+            passcodeHash:
+              typeof incoming.security.passcodeHash === 'string' &&
+              /^[a-f0-9]{64}$/i.test(incoming.security.passcodeHash)
+                ? incoming.security.passcodeHash.toLowerCase()
+                : db.portfolio.security.passcodeHash,
+            hint:
+              typeof incoming.security.hint === 'string'
+                ? incoming.security.hint.slice(0, 140)
+                : db.portfolio.security.hint,
+            isDefaultDemoCode: Boolean(incoming.security.isDefaultDemoCode),
+          }
+        : db.portfolio.security;
+
+    const cleanSeo =
+      incoming.seo && typeof incoming.seo === 'object' && !Array.isArray(incoming.seo)
+        ? {
+            title:
+              typeof incoming.seo.title === 'string'
+                ? incoming.seo.title.slice(0, 160)
+                : db.portfolio.seo.title,
+            description:
+              typeof incoming.seo.description === 'string'
+                ? incoming.seo.description.slice(0, 400)
+                : db.portfolio.seo.description,
+            keywords:
+              typeof incoming.seo.keywords === 'string'
+                ? incoming.seo.keywords.slice(0, 300)
+                : db.portfolio.seo.keywords,
+            ogSiteName:
+              typeof incoming.seo.ogSiteName === 'string'
+                ? incoming.seo.ogSiteName.slice(0, 100)
+                : db.portfolio.seo.ogSiteName,
+            robotsIndex: Boolean(incoming.seo.robotsIndex),
+          }
+        : db.portfolio.seo;
+
+    const safeInsightsConfig =
+      incoming.insightsConfig &&
+      typeof incoming.insightsConfig === 'object' &&
+      !Array.isArray(incoming.insightsConfig)
+        ? {
+            ...(db.portfolio.insightsConfig || {
+              planStatus: 'free-unlimited' as const,
+              connectedSocialIds: [],
+              completedChecklistIds: ['setup-bio-hub'],
+              feedbackSubmissions: [],
+            }),
+            connectedSocialIds: Array.isArray(incoming.insightsConfig.connectedSocialIds)
+              ? incoming.insightsConfig.connectedSocialIds.filter(
+                  (id): id is string => typeof id === 'string' && !FORBIDDEN_RECORD_KEYS.has(id),
+                ).slice(0, 20)
+              : db.portfolio.insightsConfig?.connectedSocialIds ?? [],
+            completedChecklistIds: Array.isArray(incoming.insightsConfig.completedChecklistIds)
+              ? incoming.insightsConfig.completedChecklistIds.filter(
+                  (id): id is string => typeof id === 'string' && !FORBIDDEN_RECORD_KEYS.has(id),
+                ).slice(0, 20)
+              : db.portfolio.insightsConfig?.completedChecklistIds ?? ['setup-bio-hub'],
+          }
+        : db.portfolio.insightsConfig;
+
+    const nextQrColorStyle =
+      incoming.qrColorStyle === 'classic' || incoming.qrColorStyle === 'theme'
+        ? incoming.qrColorStyle
+        : db.portfolio.qrColorStyle ?? 'theme';
 
     db = {
       ...db,
       portfolio: {
         ...db.portfolio,
-        theme: incoming.theme ?? db.portfolio.theme,
+        theme: nextTheme,
         darkMode:
           typeof incoming.darkMode === 'boolean'
             ? incoming.darkMode
             : db.portfolio.darkMode,
-        profile: incoming.profile ?? db.portfolio.profile,
-        links: Array.isArray(incoming.links) ? incoming.links : db.portfolio.links,
-        socials: Array.isArray(incoming.socials)
-          ? incoming.socials
-          : db.portfolio.socials,
-        customDomain: incoming.customDomain ?? db.portfolio.customDomain,
-        security: incoming.security ?? db.portfolio.security,
-        seo: incoming.seo ?? db.portfolio.seo,
-        insightsConfig: incoming.insightsConfig ?? db.portfolio.insightsConfig,
+        qrColorStyle: nextQrColorStyle,
+        profile: cleanProfile,
+        links: nextLinks,
+        socials: nextSocials,
+        customDomain: cleanCustomDomain,
+        security: cleanSecurity,
+        seo: cleanSeo,
+        insightsConfig: safeInsightsConfig,
       },
     };
     saveDatabase(db);
@@ -859,26 +1676,46 @@ async function startServer() {
       res.json({ ok: true });
       return;
     }
-    if (type === 'link_click' && typeof req.body?.linkId === 'string') {
+    if (
+      type === 'link_click' &&
+      typeof req.body?.linkId === 'string' &&
+      db.portfolio.links.some((l) => l.id === req.body.linkId)
+    ) {
       db = { ...db, portfolio: recordLinkClick(db.portfolio, req.body.linkId) };
       saveDatabase(db);
       res.json({ ok: true });
       return;
     }
-    if (type === 'social_click' && typeof req.body?.socialId === 'string') {
+    if (
+      type === 'social_click' &&
+      typeof req.body?.socialId === 'string' &&
+      db.portfolio.socials.some((s) => s.id === req.body.socialId)
+    ) {
       db = { ...db, portfolio: recordSocialClick(db.portfolio, req.body.socialId) };
       saveDatabase(db);
       res.json({ ok: true });
       return;
     }
-    res.status(400).json({ error: 'Unsupported event type.' });
+    res.status(400).json({ error: 'Unsupported event type or unknown target.' });
   });
 
   // Public newsletter/flock subscribe endpoint
   app.post('/api/subscribe', (req, res) => {
-    const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    if (!checkSubscribeRateLimit(clientIp)) {
+      res.status(429).json({ error: 'Too many requests. Please wait a few minutes and try again.' });
+      return;
+    }
+    const rawEmail =
+      typeof req.body?.email === 'string'
+        ? req.body.email.replace(/[\r\n\0]/g, '').trim().toLowerCase()
+        : '';
+    if (rawEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
       res.status(400).json({ error: 'Enter a valid email address.' });
+      return;
+    }
+    if (db.portfolio.analytics.subscribers.length >= 5000) {
+      res.status(503).json({ error: 'Subscriber list capacity reached.' });
       return;
     }
     const exists = db.portfolio.analytics.subscribers.some((s) => s.email === rawEmail);

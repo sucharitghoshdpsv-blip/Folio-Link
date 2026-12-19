@@ -3,6 +3,7 @@ import { ArrowUpRight, Lock, Unlock, X } from 'lucide-react';
 import { ThemeTokens } from '../data/themes';
 import { PortfolioLink } from '../types/portfolio';
 import { verifyPasscode } from '../utils/crypto';
+import { sanitizeHrefUrl, sanitizeSafeAssetUrl } from '../utils/linkExtractor';
 
 interface LinkActionModalProps {
   link: PortfolioLink | null;
@@ -51,6 +52,8 @@ export function LinkActionModal({
 
   const palette = darkMode ? theme.dark : theme.light;
   const needsUnlock = Boolean(link.isProtected && !alreadyUnlocked);
+  const safeHref = sanitizeHrefUrl(link.url);
+  const safeThumbnail = link.thumbnail ? sanitizeSafeAssetUrl(link.thumbnail) : null;
 
   async function handleUnlockSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -106,10 +109,10 @@ export function LinkActionModal({
           </p>
         </div>
 
-        {link.thumbnail && !needsUnlock && (
+        {safeThumbnail && !needsUnlock && (
           <div className={`mt-5 overflow-hidden border ${palette.border} ${theme.radiusClass}`}>
             <img
-              src={link.thumbnail}
+              src={safeThumbnail}
               alt={link.title}
               referrerPolicy="no-referrer"
               className="h-48 w-full object-cover"
@@ -199,15 +202,21 @@ export function LinkActionModal({
                 >
                   Close
                 </button>
-                <a
-                  href={link.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium ${theme.radiusClass} ${palette.accentBg} ${palette.accentSolidText}`}
-                >
-                  <span>Visit Destination</span>
-                  <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
-                </a>
+                {safeHref ? (
+                  <a
+                    href={safeHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium ${theme.radiusClass} ${palette.accentBg} ${palette.accentSolidText}`}
+                  >
+                    <span>Visit Destination</span>
+                    <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                  </a>
+                ) : (
+                  <span className="text-xs font-medium text-rose-600 dark:text-rose-400">
+                    Unsafe URL blocked
+                  </span>
+                )}
               </div>
             </div>
           </div>

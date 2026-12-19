@@ -9,6 +9,7 @@ export const SEED_PORTFOLIO_STATE: PortfolioState = {
   version: 3,
   theme: ThemeId.Botanical,
   darkMode: true,
+  qrColorStyle: 'theme',
   profile: {
     name: 'Coco the Birb',
     handle: '@Coco_the_birb',

@@ -401,3 +401,31 @@ export function getVelarisPalette(themeId: ThemeId, darkMode: boolean): VelarisP
   };
 }
 
+export interface LiquidGlassThemeConfig {
+  accentHex: string;
+  foregroundHex: string;
+}
+
+const LIQUID_GLASS_DARK_ACCENTS: Record<ThemeId, string> = {
+  [ThemeId.Botanical]: '#A3B86C',
+  [ThemeId.Minimalist]: '#F59E0B',
+  [ThemeId.Retro]: '#4ADE80',
+  [ThemeId.Cyberpunk]: '#22D3EE',
+  [ThemeId.Professional]: '#60A5FA',
+  [ThemeId.Pastel]: '#F2B5C4',
+};
+
+export function getLiquidGlassThemeConfig(
+  themeId: ThemeId,
+  darkMode: boolean,
+): LiquidGlassThemeConfig {
+  const theme = PORTFOLIO_THEMES[themeId] ?? PORTFOLIO_THEMES[ThemeId.Botanical];
+  return {
+    accentHex: darkMode
+      ? LIQUID_GLASS_DARK_ACCENTS[theme.id] ?? theme.accentHex
+      : theme.accentHex,
+    foregroundHex: darkMode ? theme.dark.qrForeground : theme.light.qrForeground,
+  };
+}
+
+

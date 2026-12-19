@@ -20,10 +20,17 @@ import {
 } from './domain';
 import {
   detectPlatformFromUrl,
+  escapeHtml,
   isPrivateOrLoopbackIp,
   parseExtractedPageMetadata,
+  sanitizeHrefUrl,
+  sanitizeSafeAssetUrl,
   validateExternalDropUrl,
 } from './linkExtractor';
+import {
+  createSignedOAuthState,
+  verifySignedOAuthState,
+} from './oauthState';
 import {
   isWeeklySyncDue,
   mergeWeeklyYoutubeLinks,
@@ -114,13 +121,13 @@ test('channel slug sanitization, validation, and site-domain share URL formattin
   const shareUrl = buildShareUrl(SEED_PORTFOLIO_STATE.customDomain, {
     fallbackOrigin: 'https://my-site.run.app',
   });
-  assert.equal(shareUrl, 'https://my-site.run.app/coco_the_birb');
+  assert.equal(shareUrl, 'https://my-site.run.app');
 
   const qrUrl = buildShareUrl(SEED_PORTFOLIO_STATE.customDomain, {
     includeQrTracking: true,
     fallbackOrigin: 'https://my-site.run.app',
   });
-  assert.equal(qrUrl, 'https://my-site.run.app/coco_the_birb?src=qr');
+  assert.equal(qrUrl, 'https://my-site.run.app/?src=qr');
 });
 
 test('SEO audit scores optimal configuration at 100', () => {
@@ -530,5 +537,210 @@ test('resolveSocialFollowerDisplay formats live counts, login_required status, s
   assert.equal(syncing?.isLive, false);
 });
 
+import {
+  buildInstagramAuthorizeUrl,
+  parseInstagramGraphResponse,
+} from './instagramGraph';
 
+test('buildInstagramAuthorizeUrl generates valid Meta OAuth URL with required scopes and redirect_uri', () => {
+  const urlString = buildInstagramAuthorizeUrl(
+    '1234567890',
+    'https://ais-dev-ozxat5xzpu55hq26hk7hyd-867490999412.asia-northeast1.run.app/auth/instagram/callback',
+    'custom-state-token',
+  );
+  const parsed = new URL(urlString);
+  assert.equal(parsed.origin, 'https://api.instagram.com');
+  assert.equal(parsed.pathname, '/oauth/authorize');
+  assert.equal(parsed.searchParams.get('client_id'), '1234567890');
+  assert.equal(
+    parsed.searchParams.get('redirect_uri'),
+    'https://ais-dev-ozxat5xzpu55hq26hk7hyd-867490999412.asia-northeast1.run.app/auth/instagram/callback',
+  );
+  assert.equal(parsed.searchParams.get('response_type'), 'code');
+  assert.equal(parsed.searchParams.get('state'), 'custom-state-token');
+  assert.ok(parsed.searchParams.get('scope')?.includes('instagram_business_basic'));
+});
+
+test('parseInstagramGraphResponse extracts numbers, strings, and fallback usernames correctly', () => {
+  const numericData = {
+    id: '17841400000000',
+    username: 'its_cocothebirb',
+    account_type: 'BUSINESS',
+    followers_count: 1250,
+    media_count: 88,
+    name: 'Coco the Birb',
+  };
+  const parsedNum = parseInstagramGraphResponse(numericData);
+  assert.equal(parsedNum.id, '17841400000000');
+  assert.equal(parsedNum.username, 'its_cocothebirb');
+  assert.equal(parsedNum.accountType, 'BUSINESS');
+  assert.equal(parsedNum.followersCount, 1250);
+  assert.equal(parsedNum.mediaCount, 88);
+  assert.equal(parsedNum.name, 'Coco the Birb');
+
+  const stringData = {
+    id: '99999999',
+    name: 'Cockatiel Star',
+    followers_count: '4500',
+    media_count: '120',
+  };
+  const parsedStr = parseInstagramGraphResponse(stringData);
+  assert.equal(parsedStr.username, 'Cockatiel Star');
+  assert.equal(parsedStr.followersCount, 4500);
+  assert.equal(parsedStr.mediaCount, 120);
+
+  const fallbackData = {};
+  const parsedFallback = parseInstagramGraphResponse(fallbackData);
+  assert.equal(parsedFallback.username, 'Instagram User');
+  assert.equal(parsedFallback.followersCount, null);
+  assert.equal(parsedFallback.mediaCount, null);
+});
+
+import {
+  buildSocialHoverProfileData,
+  supportsSocialHoverPopup,
+} from './socialHover';
+
+test('supportsSocialHoverPopup enables YouTube, Instagram, Threads, and Facebook only, and maps live counts cleanly', () => {
+  assert.equal(supportsSocialHoverPopup('youtube'), true);
+  assert.equal(supportsSocialHoverPopup('instagram'), true);
+  assert.equal(supportsSocialHoverPopup('threads'), true);
+  assert.equal(supportsSocialHoverPopup('facebook'), true);
+  assert.equal(supportsSocialHoverPopup('email'), false);
+
+  const sampleMetrics = [
+    {
+      id: 'youtube' as const,
+      platform: 'youtube' as const,
+      label: 'YouTube',
+      handle: '@Coco_the_birb',
+      profileUrl: 'https://www.youtube.com/@Coco_the_birb',
+      followers: 8920,
+      followersText: '8.92K subscribers',
+      secondaryStatLabel: '522 videos · 1,332,659 channel views',
+      status: 'live' as const,
+      fetchedAt: '2026-12-10T00:00:00.000Z',
+    },
+    {
+      id: 'instagram' as const,
+      platform: 'instagram' as const,
+      label: 'Instagram',
+      handle: '@its_cocothebirb',
+      profileUrl: 'https://www.instagram.com/ITS_COCOTHEBIRB',
+      followers: 1480,
+      followersText: '1,480 followers',
+      secondaryStatLabel: '95 posts',
+      status: 'live' as const,
+      fetchedAt: '2026-12-10T00:00:00.000Z',
+    },
+  ];
+
+  const ytSocial = SEED_PORTFOLIO_STATE.socials.find((s) => s.platform === 'youtube')!;
+  const ytHover = buildSocialHoverProfileData(
+    ytSocial,
+    SEED_PORTFOLIO_STATE.profile,
+    sampleMetrics,
+    false,
+  );
+  assert.equal(ytHover.followersDisplay, '8,920');
+  assert.equal(ytHover.followersLabel, 'subscribers');
+  assert.equal(ytHover.secondaryDisplay, '522');
+  assert.equal(ytHover.secondaryLabel, 'videos');
+  assert.equal(ytHover.ctaLabel, 'Subscribe +');
+  assert.equal(ytHover.ctaUrl, 'https://www.youtube.com/@Coco_the_birb');
+  assert.equal(ytHover.image, '/assets/aistudio/20260414_160438_1__57b99e71.jpg');
+
+  const igSocial = SEED_PORTFOLIO_STATE.socials.find((s) => s.platform === 'instagram')!;
+  const igHoverFollowing = buildSocialHoverProfileData(
+    igSocial,
+    SEED_PORTFOLIO_STATE.profile,
+    sampleMetrics,
+    true,
+  );
+  assert.equal(igHoverFollowing.followersDisplay, '1,481');
+  assert.equal(igHoverFollowing.secondaryDisplay, '95');
+  assert.equal(igHoverFollowing.secondaryLabel, 'posts');
+  assert.equal(igHoverFollowing.followingLabel, 'Following ✓');
+  assert.equal(igHoverFollowing.image, '/assets/aistudio/20250921_090634_15462edc.jpg');
+
+  const thSocial = SEED_PORTFOLIO_STATE.socials.find((s) => s.platform === 'threads')!;
+  const thHover = buildSocialHoverProfileData(thSocial, SEED_PORTFOLIO_STATE.profile, sampleMetrics);
+  assert.equal(thHover.image, '/assets/aistudio/20261129_110359_819d5c30.jpg');
+
+  const fbSocial = SEED_PORTFOLIO_STATE.socials.find((s) => s.platform === 'facebook')!;
+  const fbHover = buildSocialHoverProfileData(fbSocial, SEED_PORTFOLIO_STATE.profile, sampleMetrics);
+  assert.equal(fbHover.image, '/src/assets/images/coco_youtube_pfp.jpg');
+});
+
+import { HERO_GALLERY_SLIDES } from '../components/CocoScrollHero';
+
+test('HERO_GALLERY_SLIDES provides non-empty local Coco gallery images without external CDN dependencies', () => {
+  assert.ok(HERO_GALLERY_SLIDES.length >= 6);
+  for (const slide of HERO_GALLERY_SLIDES) {
+    assert.ok(slide.id);
+    assert.ok(slide.title);
+    assert.ok(slide.src.startsWith('/assets/') || slide.src.startsWith('/src/assets/'));
+  }
+});
+
+import { getLiquidGlassThemeConfig } from '../data/themes';
+
+test('getLiquidGlassThemeConfig maps every theme in light and dark mode to valid accent and foreground hex tokens', () => {
+  const hexRegex = /^#[0-9a-fA-F]{6}$/;
+  for (const themeId of Object.values(ThemeId)) {
+    for (const darkMode of [true, false]) {
+      const cfg = getLiquidGlassThemeConfig(themeId, darkMode);
+      assert.match(cfg.accentHex, hexRegex);
+      assert.match(cfg.foregroundHex, hexRegex);
+    }
+  }
+  assert.notEqual(
+    getLiquidGlassThemeConfig(ThemeId.Botanical, true).accentHex,
+    getLiquidGlassThemeConfig(ThemeId.Cyberpunk, true).accentHex,
+  );
+  assert.notEqual(
+    getLiquidGlassThemeConfig(ThemeId.Pastel, false).accentHex,
+    getLiquidGlassThemeConfig(ThemeId.Retro, false).accentHex,
+  );
+});
+
+test('security helpers block IPv6-mapped IPv4/CGNAT SSRF, unsafe URL schemes, XSS characters, and OAuth state replay', () => {
+  // IPv6-mapped IPv4 (dotted + hex normalized) and CGNAT blocking
+  assert.equal(isPrivateOrLoopbackIp('::ffff:127.0.0.1'), true);
+  assert.equal(isPrivateOrLoopbackIp('[::ffff:7f00:1]'), true);
+  assert.equal(isPrivateOrLoopbackIp('::ffff:a9fe:a9fe'), true);
+  assert.equal(isPrivateOrLoopbackIp('100.64.0.1'), true);
+  assert.equal(isPrivateOrLoopbackIp('::ffff:8.8.8.8'), false);
+
+  assert.equal(validateExternalDropUrl('http://[::ffff:127.0.0.1]/admin').valid, false);
+  assert.equal(validateExternalDropUrl('https://user:pass@example.com').valid, false);
+  assert.equal(validateExternalDropUrl('http://internal-service.local').valid, false);
+  assert.equal(validateExternalDropUrl('https://www.youtube.com/@Coco_the_birb').valid, true);
+
+  // URL scheme & asset path sanitization
+  assert.equal(sanitizeHrefUrl('javascript:alert(1)'), null);
+  assert.equal(sanitizeHrefUrl('data:text/html,<script>alert(1)</script>'), null);
+  assert.equal(sanitizeHrefUrl('https://www.youtube.com/@Coco_the_birb'), 'https://www.youtube.com/@Coco_the_birb');
+  assert.equal(sanitizeHrefUrl('mailto:cocothebirb.official@gmail.com'), 'mailto:cocothebirb.official@gmail.com');
+
+  assert.equal(sanitizeSafeAssetUrl('/assets/aistudio/coco.jpg'), '/assets/aistudio/coco.jpg');
+  assert.equal(sanitizeSafeAssetUrl('/assets/../etc/passwd'), null);
+  assert.equal(sanitizeSafeAssetUrl('data:image/svg+xml,<svg onload=alert(1)>'), null);
+
+  // HTML escaping
+  assert.equal(
+    escapeHtml('<img src=x onerror="alert(1)">'),
+    '&lt;img src=x onerror=&quot;alert(1)&quot;&gt;',
+  );
+
+  // Signed single-use OAuth state verification
+  const secret = 'test-signing-secret-0123456789abcdef';
+  const consumed = new Map<string, number>();
+  const signedState = createSignedOAuthState(secret, 60_000);
+  assert.equal(verifySignedOAuthState('folio-ig-auth', secret, consumed), false);
+  assert.equal(verifySignedOAuthState(`${signedState}tamper`, secret, consumed), false);
+  assert.equal(verifySignedOAuthState(signedState, secret, consumed), true);
+  // Single-use nonce replay is rejected on second attempt
+  assert.equal(verifySignedOAuthState(signedState, secret, consumed), false);
+});
 

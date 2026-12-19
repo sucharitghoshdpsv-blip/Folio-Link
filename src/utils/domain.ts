@@ -48,21 +48,19 @@ export function resolveSiteOrigin(fallbackOrigin?: string): string {
 }
 
 export function buildShareUrl(
-  config: Pick<CustomDomainConfig, 'slug'>,
+  _config?: Pick<CustomDomainConfig, 'slug'>,
   options?: { includeQrTracking?: boolean; fallbackOrigin?: string },
 ): string {
   const origin = resolveSiteOrigin(options?.fallbackOrigin);
-  const slug = sanitizeSlugInput(config.slug) || DEFAULT_CHANNEL_SLUG;
-  const full = `${origin}/${slug}`;
   if (options?.includeQrTracking) {
-    return `${full}?src=qr`;
+    return `${origin}/?src=qr`;
   }
-  return full;
+  return origin;
 }
 
 export function auditSeoConfig(
   seo: SeoConfig,
-  domainConfig: Pick<CustomDomainConfig, 'slug'>,
+  _domainConfig?: Pick<CustomDomainConfig, 'slug'>,
 ): SeoAuditResult {
   const titleLength = seo.title.trim().length;
   const descriptionLength = seo.description.trim().length;
@@ -73,7 +71,7 @@ export function auditSeoConfig(
       .split(',')
       .map((k) => k.trim())
       .filter(Boolean).length >= 3;
-  const canonicalReady = validateChannelSlug(domainConfig.slug).valid;
+  const canonicalReady = true;
 
   let score = 0;
   if (titleOptimal) score += 30;

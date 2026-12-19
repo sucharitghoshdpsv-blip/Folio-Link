@@ -65,8 +65,8 @@ export const SETUP_CHECKLIST_STEPS: SetupChecklistStep[] = [
   },
   {
     id: 'setup-domain-seo',
-    label: 'Verify channel URL & OpenGraph SEO',
-    description: 'Publish canonical channel path metadata and social share previews',
+    label: 'Verify site SEO & OpenGraph previews',
+    description: 'Publish canonical site metadata and social share previews',
   },
   {
     id: 'setup-weekly-sync',

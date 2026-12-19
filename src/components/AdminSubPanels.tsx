@@ -14,6 +14,7 @@ import type { ThemeTokens } from '../data/themes';
 import type { PortfolioState, WorkspaceTab } from '../types/portfolio';
 import { WorkspaceTab as Tabs } from '../types/portfolio';
 import { buildShareUrl } from '../utils/domain';
+import { sanitizeHrefUrl } from '../utils/linkExtractor';
 
 interface EarnPanelProps {
   state: PortfolioState;
@@ -107,7 +108,7 @@ export function EarnPanel({ state, theme, onNavigateTab }: EarnPanelProps) {
                     {item.clicks.toLocaleString()} clicks
                   </span>
                   <a
-                    href={item.url}
+                    href={sanitizeHrefUrl(item.url) ?? '#'}
                     target="_blank"
                     rel="noreferrer"
                     className={`inline-flex items-center gap-1 font-medium hover:underline ${palette.accentText}`}

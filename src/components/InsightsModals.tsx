@@ -148,7 +148,7 @@ export function ShareHubModal({
             className={`inline-flex items-center gap-2 border px-3.5 py-2 text-xs font-medium ${palette.surface} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
           >
             <QrCode className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Open Share &amp; QR Studio</span>
+            <span>Open QR &amp; Palette Options</span>
             <ExternalLink className="h-3 w-3" aria-hidden="true" />
           </button>
 

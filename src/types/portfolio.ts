@@ -20,9 +20,10 @@ export const WorkspaceTab = {
   Portfolio: 'portfolio',
   Analytics: 'analytics',
   Customize: 'customize',
-  Share: 'share',
 } as const;
 export type WorkspaceTab = (typeof WorkspaceTab)[keyof typeof WorkspaceTab];
+
+export type QrColorStyle = 'theme' | 'classic';
 
 export type SocialPlatform =
   | 'youtube'
@@ -192,18 +193,33 @@ export interface LiveSocialMetricsSnapshot {
   posts: LiveSocialPostMetric[];
 }
 
+export interface InstagramGraphConfig {
+  connected: boolean;
+  username?: string;
+  userId?: string;
+  followersCount?: number;
+  mediaCount?: number;
+  connectedAt?: string;
+  tokenType?: 'oauth' | 'manual' | 'env' | 'manual_count';
+  manualFollowersCount?: number;
+  manualMediaCount?: number;
+  error?: string;
+}
+
 export interface CreatorInsightsConfig {
   planStatus: 'free-unlimited';
   connectedSocialIds: string[];
   completedChecklistIds: string[];
   feedbackSubmissions: FeedbackEntry[];
   liveSocialMetrics?: LiveSocialMetricsSnapshot;
+  instagramGraphConfig?: InstagramGraphConfig;
 }
 
 export interface PortfolioState {
   version: number;
   theme: ThemeId;
   darkMode: boolean;
+  qrColorStyle?: QrColorStyle;
   profile: PortfolioProfile;
   links: PortfolioLink[];
   socials: SocialAccount[];
@@ -220,6 +236,7 @@ export interface PublicPortfolioPayload {
   version: number;
   theme: ThemeId;
   darkMode: boolean;
+  qrColorStyle?: QrColorStyle;
   profile: PortfolioProfile;
   links: Array<Omit<PortfolioLink, 'clicks'>>;
   socials: Array<Omit<SocialAccount, 'clicks'>>;

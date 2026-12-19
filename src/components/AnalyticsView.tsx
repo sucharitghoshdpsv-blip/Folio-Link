@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Circle,
   Download,
+  Edit3,
   ExternalLink,
   EyeOff,
   Globe,
@@ -32,6 +33,7 @@ import {
   WorkspaceTab,
 } from '../types/portfolio';
 import { exportAnalyticsCsv } from '../utils/analytics';
+import { sanitizeHrefUrl } from '../utils/linkExtractor';
 import {
   ALL_SAMPLE_ON_FLAGS,
   buildInsightsSnapshot,
@@ -43,6 +45,7 @@ import {
 import { EarnPanel, MessagingPanel } from './AdminSubPanels';
 import { AskAssistantDrawer } from './AskAssistantDrawer';
 import { FeedbackModal, ShareHubModal } from './InsightsModals';
+import { InstagramGraphModal, type InstagramModalTab } from './InstagramGraphModal';
 
 interface AnalyticsViewProps {
   state: PortfolioState;
@@ -143,6 +146,8 @@ export function AnalyticsView({
 
   const [shareOpen, setShareOpen] = useState(false);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const [instagramModalOpen, setInstagramModalOpen] = useState(false);
+  const [instagramModalTab, setInstagramModalTab] = useState<InstagramModalTab>('oauth');
   const [assistantOpen, setAssistantOpen] = useState(false);
   const [queuedPrompt, setQueuedPrompt] = useState<{ id: number; text: string } | null>(null);
   const [syncingSocials, setSyncingSocials] = useState(false);
@@ -211,6 +216,8 @@ export function AnalyticsView({
         onUpdateState((prev) => ({
           ...prev,
           insightsConfig: data.insightsConfig,
+          publicSocialStats:
+            data.insightsConfig?.liveSocialMetrics?.platforms ?? prev.publicSocialStats,
         }));
       }
     } catch {
@@ -949,7 +956,7 @@ export function AnalyticsView({
                                 {item.label}
                               </p>
                               <a
-                                href={item.profileUrl}
+                                href={sanitizeHrefUrl(item.profileUrl) ?? '#'}
                                 target="_blank"
                                 rel="noreferrer"
                                 aria-label={`Open ${item.label} profile`}
@@ -986,18 +993,51 @@ export function AnalyticsView({
                             </span>
                           )}
 
-                          <button
-                            type="button"
-                            onClick={() => handleToggleConnectSocial(item.id)}
-                            className={`inline-flex items-center gap-1 border px-3 py-1.5 text-xs font-medium whitespace-nowrap ${theme.radiusClass} ${
-                              item.connected
-                                ? `${palette.surfaceSubtle} ${palette.border} ${palette.accentText}`
-                                : `${palette.accentBg} ${palette.accentSolidText} border-transparent`
-                            }`}
-                          >
-                            {item.connected && <Check className="h-3 w-3" aria-hidden="true" />}
-                            <span>{item.connected ? 'Connected' : 'Connect'}</span>
-                          </button>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {item.id === 'instagram' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setInstagramModalTab('manual');
+                                  setInstagramModalOpen(true);
+                                }}
+                                className={`inline-flex items-center gap-1 border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap ${palette.surface} ${palette.border} ${palette.textPrimary} hover:opacity-85 ${theme.radiusClass}`}
+                              >
+                                <Edit3 className="h-3 w-3" aria-hidden="true" />
+                                <span>Manual Edit</span>
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (item.id === 'instagram') {
+                                  setInstagramModalTab('oauth');
+                                  setInstagramModalOpen(true);
+                                } else {
+                                  handleToggleConnectSocial(item.id);
+                                }
+                              }}
+                              className={`inline-flex items-center gap-1 border px-3 py-1.5 text-xs font-medium whitespace-nowrap ${theme.radiusClass} ${
+                                item.connected
+                                  ? `${palette.surfaceSubtle} ${palette.border} ${palette.accentText}`
+                                  : `${palette.accentBg} ${palette.accentSolidText} border-transparent`
+                              }`}
+                            >
+                              {item.connected && <Check className="h-3 w-3" aria-hidden="true" />}
+                              <span>
+                                {item.id === 'instagram'
+                                  ? item.connected
+                                    ? insightsConfig.instagramGraphConfig?.tokenType === 'manual_count'
+                                      ? 'Manual Count'
+                                      : 'Graph API Connected'
+                                    : 'Connect Graph API'
+                                  : item.connected
+                                    ? 'Connected'
+                                    : 'Connect'}
+                              </span>
+                            </button>
+                          </div>
                         </div>
                       </div>
                     ))}
@@ -1077,7 +1117,7 @@ export function AnalyticsView({
                               </p>
                             </div>
                             <a
-                              href={post.url}
+                              href={sanitizeHrefUrl(post.url) ?? '#'}
                               target="_blank"
                               rel="noreferrer"
                               aria-label={`Open ${post.title}`}
@@ -1456,7 +1496,7 @@ export function AnalyticsView({
         open={shareOpen}
         state={state}
         theme={theme}
-        onOpenShareQrTab={() => onNavigateTab(WorkspaceTab.Share)}
+        onOpenShareQrTab={() => onNavigateTab(WorkspaceTab.Customize)}
         onClose={() => setShareOpen(false)}
       />
 
@@ -1483,6 +1523,27 @@ export function AnalyticsView({
         darkMode={state.darkMode}
         onOpen={() => setAssistantOpen(true)}
         onClose={() => setAssistantOpen(false)}
+      />
+
+      <InstagramGraphModal
+        open={instagramModalOpen}
+        initialTab={instagramModalTab}
+        state={state}
+        theme={theme}
+        ownerToken={ownerToken}
+        onClose={() => setInstagramModalOpen(false)}
+        onConnectedSuccess={async (updatedInsights) => {
+          if (updatedInsights) {
+            onUpdateState((prev) => ({
+              ...prev,
+              insightsConfig: updatedInsights,
+              publicSocialStats:
+                updatedInsights.liveSocialMetrics?.platforms ?? prev.publicSocialStats,
+            }));
+          } else {
+            await handleSyncLiveSocials();
+          }
+        }}
       />
     </div>
   );

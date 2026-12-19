@@ -7,24 +7,69 @@ const PRIVATE_HOSTNAMES = new Set([
   '::1',
   '[::1]',
   'metadata.google.internal',
+  'metadata',
 ]);
 
-export function isPrivateOrLoopbackIp(ip: string): boolean {
-  const clean = ip.replace(/^\[|\]$/g, '').toLowerCase();
-  if (clean === '::1' || clean === '0:0:0:0:0:0:0:1' || clean === '::') {
+function isPrivateIpv4Tuple(a: number, b: number, c: number, d: number): boolean {
+  if ([a, b, c, d].some((octet) => !Number.isInteger(octet) || octet < 0 || octet > 255)) {
     return true;
   }
-  if (clean.startsWith('fe80:') || clean.startsWith('fc') || clean.startsWith('fd')) {
-    return true;
-  }
-  const v4Match = clean.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (!v4Match) return false;
-  const [, a, b] = v4Match.map(Number);
-  if (a === 10 || a === 127 || a === 0) return true;
-  if (a === 169 && b === 254) return true;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+  if (a === 169 && b === 254) return true; // Link-local & cloud metadata
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true; // Benchmark private
+  if (a >= 224) return true; // Multicast & reserved
   return false;
+}
+
+export function isPrivateOrLoopbackIp(ip: string): boolean {
+  const withoutZone = ip.replace(/^\[|\]$/g, '').split('%')[0].toLowerCase().trim();
+  if (!withoutZone) return true;
+
+  if (
+    withoutZone === '::1' ||
+    withoutZone === '0:0:0:0:0:0:0:1' ||
+    withoutZone === '::' ||
+    withoutZone === '0:0:0:0:0:0:0:0'
+  ) {
+    return true;
+  }
+
+  // IPv6 link-local (fe80::/10), unique local (fc00::/7), multicast (ff00::/8)
+  if (/^(fe[89ab]|fc|fd|ff)[0-9a-f]{0,2}:/i.test(withoutZone)) {
+    return true;
+  }
+
+  // IPv6-mapped IPv4 dotted form (e.g. ::ffff:127.0.0.1 or 0:0:0:0:0:ffff:127.0.0.1)
+  const v6MappedDotted = withoutZone.match(/^(?:0{1,4}:)*::?ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/i);
+  if (v6MappedDotted) {
+    return isPrivateIpv4Tuple(
+      Number(v6MappedDotted[1]),
+      Number(v6MappedDotted[2]),
+      Number(v6MappedDotted[3]),
+      Number(v6MappedDotted[4]),
+    );
+  }
+
+  // IPv6-mapped IPv4 normalized hex form (e.g. ::ffff:7f00:1 or 0:0:0:0:0:ffff:a9fe:a9fe)
+  const v6MappedHex = withoutZone.match(/^(?:0{1,4}:)*::?ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+  if (v6MappedHex) {
+    const hi = Number.parseInt(v6MappedHex[1], 16);
+    const lo = Number.parseInt(v6MappedHex[2], 16);
+    return isPrivateIpv4Tuple((hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff);
+  }
+
+  const v4Match = withoutZone.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!v4Match) return false;
+  return isPrivateIpv4Tuple(
+    Number(v4Match[1]),
+    Number(v4Match[2]),
+    Number(v4Match[3]),
+    Number(v4Match[4]),
+  );
 }
 
 export function validateExternalDropUrl(rawUrl: string): {
@@ -36,14 +81,28 @@ export function validateExternalDropUrl(rawUrl: string): {
   if (!trimmed) {
     return { valid: false, normalizedUrl: '', error: 'Paste a webpage or social URL to extract.' };
   }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) && !/^https?:/i.test(trimmed)) {
+    return { valid: false, normalizedUrl: '', error: 'Only http:// and https:// URLs are supported.' };
+  }
   const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
   try {
     const parsed = new URL(candidate);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return { valid: false, normalizedUrl: '', error: 'Only http:// and https:// URLs are supported.' };
     }
-    const host = parsed.hostname.toLowerCase();
-    if (PRIVATE_HOSTNAMES.has(host) || isPrivateOrLoopbackIp(host)) {
+    if (parsed.username || parsed.password) {
+      return { valid: false, normalizedUrl: '', error: 'URLs with embedded credentials cannot be fetched.' };
+    }
+    const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+    if (
+      !host ||
+      PRIVATE_HOSTNAMES.has(host) ||
+      host.endsWith('.localhost') ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      !host.includes('.') ||
+      isPrivateOrLoopbackIp(host)
+    ) {
       return { valid: false, normalizedUrl: '', error: 'Local or private network URLs cannot be fetched.' };
     }
     return { valid: true, normalizedUrl: parsed.toString() };
@@ -53,8 +112,10 @@ export function validateExternalDropUrl(rawUrl: string): {
 }
 
 export function sanitizeHrefUrl(raw: string): string | null {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
   try {
-    const parsed = new URL(raw);
+    const parsed = new URL(trimmed);
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'mailto:') {
       return parsed.toString();
     }
@@ -62,6 +123,33 @@ export function sanitizeHrefUrl(raw: string): string | null {
   } catch {
     return null;
   }
+}
+
+export function sanitizeSafeAssetUrl(raw: string): string | null {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  if (trimmed.startsWith('/assets/') || trimmed.startsWith('/src/assets/')) {
+    if (trimmed.includes('..') || trimmed.startsWith('//')) return null;
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function escapeHtml(input: string): string {
+  return String(input)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function decodeHtmlEntities(text: string): string {
