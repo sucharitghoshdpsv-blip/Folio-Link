@@ -5,17 +5,22 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import { GoogleGenAI } from '@google/genai';
+import nodemailer from 'nodemailer';
 import { createServer as createViteServer } from 'vite';
 import { SEED_PORTFOLIO_STATE } from './src/data/seedPortfolio.ts';
 import {
   DeviceViewport,
   ThemeId,
+  type GalleryPhoto,
   type LiveSocialMetricsSnapshot,
   type LiveSocialPlatformMetric,
   type PortfolioLink,
   type PortfolioState,
   type PublicPortfolioPayload,
   type SocialAccount,
+  type WeeklyDigestConfig,
+  type WeeklyDigestDraft,
+  type WeeklyDigestHistoryEntry,
 } from './src/types/portfolio.ts';
 import {
   recordLinkClick,
@@ -50,6 +55,7 @@ import {
   extractVideoIdsFromHtml,
   isWeeklySyncDue,
   parseYoutubeRssEntries,
+  restoreMissingSeedShorts,
   type ParsedYoutubeItem,
 } from './src/utils/youtubeFeed.ts';
 import {
@@ -58,6 +64,20 @@ import {
   fetchInstagramGraphProfile,
   type InstagramGraphProfileData,
 } from './src/utils/instagramGraph.ts';
+import { validateCollabInquiryInput } from './src/utils/collabKit.ts';
+import {
+  buildPlainTextDigestEmail,
+  buildSafeHtmlDigestEmail,
+  computeNextWeeklyDigestRun,
+  DEFAULT_WEEKLY_DIGEST_SCHEDULE,
+  getLatestVideoLinks,
+  isWeeklyDigestDue,
+  sanitizeDigestDraft,
+  SEED_GALLERY_PHOTOS,
+  mergeMissingSeedGalleryPhotos,
+  validateGalleryPhotoInput,
+  validateWeeklyDigestScheduleInput,
+} from './src/utils/galleryAndDigest.ts';
 
 interface StoredDatabase {
   portfolio: PortfolioState;
@@ -79,11 +99,13 @@ interface StoredDatabase {
     username?: string;
     updatedAt: string;
   };
+  weeklyDigest?: WeeklyDigestConfig;
 }
 
 const PORT = 3000;
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 const STORE_PATH = path.resolve(DATA_DIR, 'portfolio-store.json');
+const GALLERY_UPLOADS_DIR = path.resolve(DATA_DIR, 'gallery-uploads');
 
 // Session signing secret: process.env.SESSION_SECRET or ephemeral random key
 const SESSION_SECRET =
@@ -111,6 +133,12 @@ function loadDatabase(): StoredDatabase {
           portfolio: {
             ...SEED_PORTFOLIO_STATE,
             ...parsed.portfolio,
+            links: restoreMissingSeedShorts(
+              Array.isArray(parsed.portfolio.links)
+                ? parsed.portfolio.links
+                : structuredClone(SEED_PORTFOLIO_STATE.links),
+              SEED_PORTFOLIO_STATE.links,
+            ),
             profile: {
               ...SEED_PORTFOLIO_STATE.profile,
               ...(parsed.portfolio.profile ?? {}),
@@ -164,6 +192,12 @@ function loadDatabase(): StoredDatabase {
               liveSocialMetrics: parsed.portfolio.insightsConfig?.liveSocialMetrics,
               instagramGraphConfig: parsed.portfolio.insightsConfig?.instagramGraphConfig,
             },
+            galleryPhotos: Array.isArray(parsed.portfolio.galleryPhotos)
+              ? mergeMissingSeedGalleryPhotos(
+                  parsed.portfolio.galleryPhotos,
+                  SEED_GALLERY_PHOTOS,
+                )
+              : structuredClone(SEED_GALLERY_PHOTOS),
           },
           ownerAuth: {
             passcodeHash: parsed.ownerAuth?.passcodeHash ?? null,
@@ -171,6 +205,22 @@ function loadDatabase(): StoredDatabase {
           },
           instagramAuth: parsed.instagramAuth ?? undefined,
           instagramManualOverride: parsed.instagramManualOverride ?? undefined,
+          weeklyDigest: parsed.weeklyDigest?.schedule
+            ? {
+                schedule: {
+                  ...DEFAULT_WEEKLY_DIGEST_SCHEDULE,
+                  ...parsed.weeklyDigest.schedule,
+                },
+                currentDraft: parsed.weeklyDigest.currentDraft ?? null,
+                history: Array.isArray(parsed.weeklyDigest.history)
+                  ? parsed.weeklyDigest.history.slice(0, 30)
+                  : [],
+              }
+            : {
+                schedule: { ...DEFAULT_WEEKLY_DIGEST_SCHEDULE },
+                currentDraft: null,
+                history: [],
+              },
         };
       }
     }
@@ -179,7 +229,10 @@ function loadDatabase(): StoredDatabase {
   }
 
   return {
-    portfolio: structuredClone(SEED_PORTFOLIO_STATE),
+    portfolio: {
+      ...structuredClone(SEED_PORTFOLIO_STATE),
+      galleryPhotos: structuredClone(SEED_GALLERY_PHOTOS),
+    },
     ownerAuth: {
       passcodeHash: null,
       salt: null,
@@ -191,6 +244,11 @@ function loadDatabase(): StoredDatabase {
       mediaCount: 449,
       username: 'its_cocothebirb',
       updatedAt: '2026-12-12T08:45:00.000Z',
+    },
+    weeklyDigest: {
+      schedule: { ...DEFAULT_WEEKLY_DIGEST_SCHEDULE },
+      currentDraft: null,
+      history: [],
     },
   };
 }
@@ -261,7 +319,52 @@ function toPublicPayload(portfolio: PortfolioState): PublicPortfolioPayload {
     seo: portfolio.seo,
     youtubeSync: portfolio.youtubeSync,
     publicSocialStats: portfolio.insightsConfig?.liveSocialMetrics?.platforms ?? [],
+    galleryPhotos: (portfolio.galleryPhotos ?? []).filter((p) => p.visible !== false),
   };
+}
+
+function getGeminiClient(): GoogleGenAI | null {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+}
+
+function signUnsubscribeToken(email: string): string {
+  const normalized = email.trim().toLowerCase();
+  const sig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(`unsub:${normalized}`)
+    .digest('base64url');
+  const emailB64 = Buffer.from(normalized, 'utf8').toString('base64url');
+  return `${emailB64}.${sig}`;
+}
+
+function verifyUnsubscribeToken(token: string): string | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [emailB64, sig] = parts;
+  let email: string;
+  try {
+    email = Buffer.from(emailB64, 'base64url').toString('utf8').trim().toLowerCase();
+  } catch {
+    return null;
+  }
+  if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return null;
+  }
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(`unsub:${email}`)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+  return email;
 }
 
 function extractBearerToken(req: express.Request): string | undefined {
@@ -539,7 +642,7 @@ async function startServer() {
           }
         }
 
-        if (!latestVideo) {
+        if (!latestVideo || (recentShorts.length === 0 && db.portfolio.links.some((l) => l.sourceTag === 'weekly-video' && l.id === `link-yt-video-${latestVideo!.videoId}`))) {
           const existingWeekly = db.portfolio.links.find((l) => l.sourceTag === 'weekly-video');
           if (existingWeekly) {
             latestVideo = {
@@ -547,7 +650,7 @@ async function startServer() {
               title: existingWeekly.title,
               url: existingWeekly.url,
               thumbnail: existingWeekly.thumbnail || '',
-              publishedAt: new Date().toISOString(),
+              publishedAt: latestVideo?.publishedAt || new Date().toISOString(),
               isShort: false,
             };
           }
@@ -866,6 +969,354 @@ async function startServer() {
 
   const checkAuthRateLimit = createSlidingRateLimiter(25, 10 * 60 * 1000);
   const checkSubscribeRateLimit = createSlidingRateLimiter(30, 10 * 60 * 1000);
+  const checkCollabRateLimit = createSlidingRateLimiter(12, 10 * 60 * 1000);
+  const checkGalleryLikeRateLimit = createSlidingRateLimiter(60, 5 * 60 * 1000);
+
+  let weeklyDigestInFlight = false;
+
+  function ensureWeeklyDigestConfig(): WeeklyDigestConfig {
+    if (!db.weeklyDigest) {
+      db = {
+        ...db,
+        weeklyDigest: {
+          schedule: { ...DEFAULT_WEEKLY_DIGEST_SCHEDULE },
+          currentDraft: null,
+          history: [],
+        },
+      };
+    }
+    return db.weeklyDigest!;
+  }
+
+  function resolveHubBaseUrl(req?: express.Request): string {
+    const envUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+    if (envUrl && /^https?:\/\//i.test(envUrl)) return envUrl;
+    if (req) return `${req.protocol}://${req.get('host')}`.replace(/\/+$/, '');
+    return `http://localhost:${PORT}`;
+  }
+
+  async function generateAiWeeklyDigestDraft(): Promise<WeeklyDigestDraft> {
+    const ai = getGeminiClient();
+    if (!ai) {
+      throw new Error(
+        'GEMINI_API_KEY is not configured. Open Settings > Secrets to set your API key.',
+      );
+    }
+
+    const digestConfig = ensureWeeklyDigestConfig();
+    const latestVideos = getLatestVideoLinks(db.portfolio.links);
+    const videoSummary = latestVideos.length
+      ? latestVideos
+          .map((v, i) => `${i + 1}. "${v.title}" (${v.metricLabel || 'YouTube'})`)
+          .join('\n')
+      : 'No new videos synced yet this week.';
+
+    const notePart = digestConfig.schedule.customNote
+      ? `\nCreator note to weave in naturally: ${digestConfig.schedule.customNote}`
+      : '';
+
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      system_instruction:
+        'You write warm, cozy, playful weekly community emails for Coco the Birb (@Coco_the_birb), a cockatiel YouTube & Shorts creator featuring Coco and Mico. Every email genuinely checks in on subscribers\' well-being (rest, hydration, small wins, hope their week is going smoothly) and shares a short, upbeat recap of the latest videos without being salesy or spammy. Keep paragraphs concise (2-4 sentences each), friendly, and family-safe. Return strictly valid JSON matching the requested schema.',
+      input: `Write this week's Flock Check-In email for ${db.portfolio.profile.name} (${db.portfolio.profile.handle}).\n\nLatest uploads from the channel:\n${videoSummary}${notePart}`,
+      store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            subject: {
+              type: 'string',
+              description: 'Warm, concise email subject line under 72 characters.',
+            },
+            previewText: {
+              type: 'string',
+              description: 'Short inbox preview snippet under 110 characters.',
+            },
+            wellbeingParagraph: {
+              type: 'string',
+              description: 'Friendly opening paragraph checking in on how the reader is doing this week.',
+            },
+            videoUpdateParagraph: {
+              type: 'string',
+              description: 'Short, lively paragraph highlighting the latest Coco & Mico videos and Shorts.',
+            },
+            closingParagraph: {
+              type: 'string',
+              description: 'Cozy sign-off wishing the Flock a gentle week ahead.',
+            },
+          },
+          required: [
+            'subject',
+            'previewText',
+            'wellbeingParagraph',
+            'videoUpdateParagraph',
+            'closingParagraph',
+          ],
+        },
+      },
+    });
+
+    const rawText = (interaction.output_text ?? '').trim();
+    if (!rawText) {
+      throw new Error('Gemini returned an empty email draft.');
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      throw new Error('Could not parse generated email draft JSON.');
+    }
+
+    const sanitized = sanitizeDigestDraft(
+      parsed,
+      latestVideos.map((v) => v.title),
+      'ai',
+    );
+    if (!sanitized) {
+      throw new Error('Generated draft was missing required email sections.');
+    }
+
+    db = {
+      ...db,
+      weeklyDigest: {
+        ...ensureWeeklyDigestConfig(),
+        currentDraft: sanitized,
+      },
+    };
+    saveDatabase(db);
+    return sanitized;
+  }
+
+  function getEmailDeliveryConfig() {
+    const gmailUser = (process.env.GMAIL_USER || '').trim();
+    const gmailAppPassword = (process.env.GMAIL_APP_PASSWORD || '')
+      .replace(/\s+/g, '')
+      .trim();
+    if (gmailUser && gmailAppPassword) {
+      return {
+        provider: 'gmail' as const,
+        configured: true,
+        gmailUser,
+        gmailAppPassword,
+        resendApiKey: '',
+        resendFromEmail: '',
+      };
+    }
+
+    const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
+    const resendFromEmail = (process.env.FLOCK_FROM_EMAIL || '').trim();
+    if (resendApiKey && resendFromEmail) {
+      return {
+        provider: 'resend' as const,
+        configured: true,
+        gmailUser: '',
+        gmailAppPassword: '',
+        resendApiKey,
+        resendFromEmail,
+      };
+    }
+
+    return {
+      provider: 'none' as const,
+      configured: false,
+      gmailUser: '',
+      gmailAppPassword: '',
+      resendApiKey: '',
+      resendFromEmail: '',
+    };
+  }
+
+  async function sendDigestEmails(params: {
+    draft: WeeklyDigestDraft;
+    recipients: string[];
+    trigger: 'scheduled' | 'manual';
+    hubUrl: string;
+  }): Promise<{ sentCount: number; failedCount: number; entry: WeeklyDigestHistoryEntry }> {
+    const delivery = getEmailDeliveryConfig();
+    if (!delivery.configured) {
+      throw new Error(
+        'To enable automatic sending, add GMAIL_USER and GMAIL_APP_PASSWORD in Settings > Secrets (no domain needed).',
+      );
+    }
+
+    const digestConfig = ensureWeeklyDigestConfig();
+    const videos = getLatestVideoLinks(db.portfolio.links);
+    const senderName = digestConfig.schedule.senderName || db.portfolio.profile.name;
+    let sentCount = 0;
+    let failedCount = 0;
+    let lastError = '';
+
+    const gmailTransporter =
+      delivery.provider === 'gmail'
+        ? nodemailer.createTransport({
+            service: 'gmail',
+            auth: {
+              user: delivery.gmailUser,
+              pass: delivery.gmailAppPassword,
+            },
+          })
+        : null;
+
+    for (const email of params.recipients) {
+      const unsubUrl = `${params.hubUrl}/api/unsubscribe?token=${encodeURIComponent(
+        signUnsubscribeToken(email),
+      )}`;
+      const text = buildPlainTextDigestEmail({
+        draft: params.draft,
+        videos,
+        hubUrl: params.hubUrl,
+        unsubscribeUrl: unsubUrl,
+        senderName,
+      });
+      const html = buildSafeHtmlDigestEmail({
+        draft: params.draft,
+        videos,
+        hubUrl: params.hubUrl,
+        unsubscribeUrl: unsubUrl,
+        senderName,
+      });
+
+      try {
+        if (delivery.provider === 'gmail' && gmailTransporter) {
+          await gmailTransporter.sendMail({
+            from: `"${senderName.replace(/["\r\n]/g, '')}" <${delivery.gmailUser}>`,
+            to: email,
+            subject: params.draft.subject,
+            text,
+            html,
+          });
+          sentCount += 1;
+        } else {
+          const resp = await fetch('https://api.resend.com/emails', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${delivery.resendApiKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              from: delivery.resendFromEmail.includes('<')
+                ? delivery.resendFromEmail
+                : `${senderName} <${delivery.resendFromEmail}>`,
+              to: [email],
+              subject: params.draft.subject,
+              text,
+              html,
+            }),
+          });
+          if (resp.ok) {
+            sentCount += 1;
+          } else {
+            failedCount += 1;
+            lastError = `Resend HTTP ${resp.status}`;
+          }
+        }
+      } catch (err) {
+        failedCount += 1;
+        lastError = err instanceof Error ? err.message : 'Error sending email';
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const entry: WeeklyDigestHistoryEntry = {
+      id: `dig-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+      subject: params.draft.subject,
+      status: sentCount > 0 ? 'sent' : 'failed',
+      recipientCount: sentCount,
+      trigger: params.trigger,
+      createdAt: nowIso,
+      error: sentCount === 0 && lastError ? lastError : undefined,
+    };
+
+    const current = ensureWeeklyDigestConfig();
+    db = {
+      ...db,
+      weeklyDigest: {
+        ...current,
+        schedule: {
+          ...current.schedule,
+          lastRunAt: nowIso,
+          lastSentAt: sentCount > 0 ? nowIso : current.schedule.lastSentAt,
+        },
+        history: [entry, ...current.history].slice(0, 30),
+      },
+    };
+    saveDatabase(db);
+    return { sentCount, failedCount, entry };
+  }
+
+  async function runScheduledWeeklyDigestCheck(): Promise<void> {
+    if (weeklyDigestInFlight) return;
+    const digestConfig = ensureWeeklyDigestConfig();
+    if (!isWeeklyDigestDue(digestConfig.schedule)) return;
+
+    weeklyDigestInFlight = true;
+    const nowIso = new Date().toISOString();
+    try {
+      const draft = await generateAiWeeklyDigestDraft();
+      const recipients = db.portfolio.analytics.subscribers.map((s) => s.email);
+      const { configured } = getEmailDeliveryConfig();
+
+      if (digestConfig.schedule.autoSend && configured && recipients.length > 0) {
+        await sendDigestEmails({
+          draft,
+          recipients,
+          trigger: 'scheduled',
+          hubUrl: resolveHubBaseUrl(),
+        });
+      } else {
+        const entry: WeeklyDigestHistoryEntry = {
+          id: `dig-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+          subject: draft.subject,
+          status: 'draft_ready',
+          recipientCount: recipients.length,
+          trigger: 'scheduled',
+          createdAt: nowIso,
+        };
+        const current = ensureWeeklyDigestConfig();
+        db = {
+          ...db,
+          weeklyDigest: {
+            ...current,
+            schedule: { ...current.schedule, lastRunAt: nowIso },
+            history: [entry, ...current.history].slice(0, 30),
+          },
+        };
+        saveDatabase(db);
+      }
+    } catch {
+      const current = ensureWeeklyDigestConfig();
+      db = {
+        ...db,
+        weeklyDigest: {
+          ...current,
+          schedule: { ...current.schedule, lastRunAt: nowIso },
+          history: [
+            {
+              id: `dig-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+              subject: 'Scheduled weekly digest',
+              status: 'failed' as const,
+              recipientCount: 0,
+              trigger: 'scheduled' as const,
+              createdAt: nowIso,
+              error: 'Unable to generate AI draft automatically. Check GEMINI_API_KEY in Secrets.',
+            },
+            ...current.history,
+          ].slice(0, 30),
+        },
+      };
+      saveDatabase(db);
+    } finally {
+      weeklyDigestInFlight = false;
+    }
+  }
+
+  // Check weekly Flock digest schedule every 15 minutes
+  setInterval(() => {
+    void runScheduledWeeklyDigestCheck();
+  }, 15 * 60 * 1000).unref?.();
 
   const requireOwner: express.RequestHandler = (req, res, next) => {
     const token = extractBearerToken(req);
@@ -1657,10 +2108,370 @@ async function startServer() {
         security: cleanSecurity,
         seo: cleanSeo,
         insightsConfig: safeInsightsConfig,
+        galleryPhotos: db.portfolio.galleryPhotos ?? structuredClone(SEED_GALLERY_PHOTOS),
       },
     };
     saveDatabase(db);
     res.json(db.portfolio);
+  });
+
+  // Public Gallery upload file serving (strict filename + path confinement)
+  app.get('/api/gallery-uploads/:filename', (req, res) => {
+    const filename = String(req.params.filename || '');
+    if (!/^[a-f0-9-]{8,64}\.(jpg|jpeg|png|webp)$/i.test(filename)) {
+      res.status(400).json({ error: 'Invalid image name.' });
+      return;
+    }
+    const resolved = path.resolve(GALLERY_UPLOADS_DIR, filename);
+    if (!resolved.startsWith(GALLERY_UPLOADS_DIR + path.sep) || !fs.existsSync(resolved)) {
+      res.status(404).json({ error: 'Image not found.' });
+      return;
+    }
+    const ext = path.extname(filename).toLowerCase();
+    const mime =
+      ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.sendFile(resolved);
+  });
+
+  // Public Gallery photo heart reaction endpoint (rate-limited)
+  app.post('/api/gallery/:id/like', (req, res) => {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    if (!checkGalleryLikeRateLimit(clientIp)) {
+      res.status(429).json({ error: 'Too many reactions. Please wait a moment.' });
+      return;
+    }
+    const id = String(req.params.id || '').trim();
+    const action = req.body?.action === 'unlike' ? 'unlike' : 'like';
+    const photos = db.portfolio.galleryPhotos ?? [];
+    const target = photos.find((p) => p.id === id && p.visible !== false);
+    if (!target) {
+      res.status(404).json({ error: 'Photo not found.' });
+      return;
+    }
+    const nextLikes = Math.max(0, Math.min(1_000_000, target.likes + (action === 'unlike' ? -1 : 1)));
+    const nextPhotos = photos.map((p) => (p.id === id ? { ...p, likes: nextLikes } : p));
+    db = {
+      ...db,
+      portfolio: {
+        ...db.portfolio,
+        galleryPhotos: nextPhotos,
+      },
+    };
+    saveDatabase(db);
+    res.json({ ok: true, id, likes: nextLikes });
+  });
+
+  // Owner-only Gallery CRUD (supports safe URL or compressed image upload)
+  app.post('/api/owner/gallery', requireOwner, (req, res) => {
+    const photos = db.portfolio.galleryPhotos ?? [];
+    if (photos.length >= 60) {
+      res.status(400).json({ error: 'Gallery limit of 60 photos reached.' });
+      return;
+    }
+
+    let imageUrl = typeof req.body?.imageUrl === 'string' ? req.body.imageUrl.trim() : '';
+
+    // Optional base64 image upload (from client-side resized canvas)
+    if (typeof req.body?.imageDataUrl === 'string' && req.body.imageDataUrl.startsWith('data:image/')) {
+      const match = req.body.imageDataUrl.match(/^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)$/);
+      if (!match) {
+        res.status(400).json({ error: 'Only JPEG, PNG, or WebP images are supported.' });
+        return;
+      }
+      const ext = match[1] === 'jpeg' ? 'jpg' : match[1];
+      const buffer = Buffer.from(match[2], 'base64');
+      if (buffer.length === 0 || buffer.length > 750 * 1024) {
+        res.status(400).json({ error: 'Uploaded photo must be under 750 KB.' });
+        return;
+      }
+      if (!fs.existsSync(GALLERY_UPLOADS_DIR)) {
+        fs.mkdirSync(GALLERY_UPLOADS_DIR, { recursive: true });
+      }
+      const filename = `${crypto.randomUUID()}.${ext}`;
+      const resolved = path.resolve(GALLERY_UPLOADS_DIR, filename);
+      if (!resolved.startsWith(GALLERY_UPLOADS_DIR + path.sep)) {
+        res.status(400).json({ error: 'Invalid upload destination.' });
+        return;
+      }
+      fs.writeFileSync(resolved, buffer);
+      imageUrl = `/api/gallery-uploads/${filename}`;
+    }
+
+    const validation = validateGalleryPhotoInput({
+      ...(req.body as Record<string, unknown>),
+      imageUrl,
+    });
+    if (!validation.ok) {
+      res.status(400).json({ error: validation.error });
+      return;
+    }
+
+    const newPhoto: GalleryPhoto = {
+      id: `photo-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      title: validation.data.title,
+      caption: validation.data.caption,
+      imageUrl: validation.data.imageUrl,
+      birdTag: validation.data.birdTag,
+      dateLabel: validation.data.dateLabel,
+      objectPosition: 'object-center',
+      likes: 0,
+      visible: true,
+      createdAt: new Date().toISOString(),
+    };
+
+    const nextPhotos = [newPhoto, ...photos];
+    db = {
+      ...db,
+      portfolio: {
+        ...db.portfolio,
+        galleryPhotos: nextPhotos,
+      },
+    };
+    saveDatabase(db);
+    res.status(201).json({ ok: true, photo: newPhoto, galleryPhotos: nextPhotos });
+  });
+
+  app.patch('/api/owner/gallery/:id', requireOwner, (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const photos = db.portfolio.galleryPhotos ?? [];
+    const target = photos.find((p) => p.id === id);
+    if (!target) {
+      res.status(404).json({ error: 'Photo not found.' });
+      return;
+    }
+    const nextPhotos = photos.map((p): GalleryPhoto => {
+      if (p.id !== id) return p;
+      const rawTag = req.body?.birdTag;
+      const birdTag =
+        rawTag === 'coco' || rawTag === 'mico' || rawTag === 'duo' ? rawTag : p.birdTag;
+      return {
+        ...p,
+        title: typeof req.body?.title === 'string' && req.body.title.trim()
+          ? req.body.title.trim().slice(0, 80)
+          : p.title,
+        caption: typeof req.body?.caption === 'string'
+          ? req.body.caption.trim().slice(0, 260)
+          : p.caption,
+        dateLabel: typeof req.body?.dateLabel === 'string'
+          ? req.body.dateLabel.trim().slice(0, 24)
+          : p.dateLabel,
+        birdTag,
+        visible: typeof req.body?.visible === 'boolean' ? req.body.visible : p.visible,
+      };
+    });
+    db = {
+      ...db,
+      portfolio: {
+        ...db.portfolio,
+        galleryPhotos: nextPhotos,
+      },
+    };
+    saveDatabase(db);
+    res.json({ ok: true, galleryPhotos: nextPhotos });
+  });
+
+  app.delete('/api/owner/gallery/:id', requireOwner, (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const photos = db.portfolio.galleryPhotos ?? [];
+    const target = photos.find((p) => p.id === id);
+    if (!target) {
+      res.status(404).json({ error: 'Photo not found.' });
+      return;
+    }
+    if (target.imageUrl.startsWith('/api/gallery-uploads/')) {
+      const filename = path.basename(target.imageUrl);
+      const resolved = path.resolve(GALLERY_UPLOADS_DIR, filename);
+      if (resolved.startsWith(GALLERY_UPLOADS_DIR + path.sep) && fs.existsSync(resolved)) {
+        try {
+          fs.unlinkSync(resolved);
+        } catch {
+          // Ignore file removal errors
+        }
+      }
+    }
+    const nextPhotos = photos.filter((p) => p.id !== id);
+    db = {
+      ...db,
+      portfolio: {
+        ...db.portfolio,
+        galleryPhotos: nextPhotos,
+      },
+    };
+    saveDatabase(db);
+    res.json({ ok: true, galleryPhotos: nextPhotos });
+  });
+
+  // Owner-only Weekly AI Flock Digest status, schedule, generation, and sending
+  app.get('/api/owner/digest', requireOwner, (_req, res) => {
+    const digest = ensureWeeklyDigestConfig();
+    const delivery = getEmailDeliveryConfig();
+    res.json({
+      schedule: digest.schedule,
+      currentDraft: digest.currentDraft,
+      history: digest.history,
+      subscriberCount: db.portfolio.analytics.subscribers.length,
+      emailDeliveryConfigured: delivery.configured,
+      emailDeliveryProvider: delivery.provider,
+      geminiConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
+      nextScheduledRunAt: computeNextWeeklyDigestRun(digest.schedule),
+      latestVideos: getLatestVideoLinks(db.portfolio.links).map((v) => ({
+        title: v.title,
+        url: v.url,
+        metricLabel: v.metricLabel,
+      })),
+    });
+  });
+
+  app.put('/api/owner/digest/schedule', requireOwner, (req, res) => {
+    const digest = ensureWeeklyDigestConfig();
+    const nextSchedule = validateWeeklyDigestScheduleInput(
+      (req.body ?? {}) as Record<string, unknown>,
+      digest.schedule,
+    );
+    db = {
+      ...db,
+      weeklyDigest: {
+        ...digest,
+        schedule: nextSchedule,
+      },
+    };
+    saveDatabase(db);
+    res.json({
+      ok: true,
+      schedule: nextSchedule,
+      nextScheduledRunAt: computeNextWeeklyDigestRun(nextSchedule),
+    });
+  });
+
+  app.post('/api/owner/digest/generate', requireOwner, async (_req, res) => {
+    try {
+      const draft = await generateAiWeeklyDigestDraft();
+      res.json({ ok: true, currentDraft: draft });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Unable to generate weekly email draft.';
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.post('/api/owner/digest/send', requireOwner, async (req, res) => {
+    const digest = ensureWeeklyDigestConfig();
+    const incomingDraft = req.body?.draft
+      ? sanitizeDigestDraft(
+          req.body.draft,
+          getLatestVideoLinks(db.portfolio.links).map((v) => v.title),
+          digest.currentDraft?.generatedBy ?? 'manual',
+        )
+      : digest.currentDraft;
+
+    if (!incomingDraft) {
+      res.status(400).json({ error: 'Generate or write a weekly email draft first.' });
+      return;
+    }
+
+    const delivery = getEmailDeliveryConfig();
+    if (!delivery.configured) {
+      res.status(400).json({
+        error:
+          'To enable automatic sending, add GMAIL_USER and GMAIL_APP_PASSWORD in Settings > Secrets (no domain needed). Or use Open in Gmail right below to send manually in one click!',
+      });
+      return;
+    }
+
+    const testEmail =
+      typeof req.body?.testEmail === 'string'
+        ? req.body.testEmail.replace(/[\r\n\0]/g, '').trim().toLowerCase()
+        : '';
+
+    let recipients: string[];
+    if (testEmail) {
+      if (testEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(testEmail)) {
+        res.status(400).json({ error: 'Enter a valid test email address.' });
+        return;
+      }
+      recipients = [testEmail];
+    } else {
+      recipients = db.portfolio.analytics.subscribers.map((s) => s.email);
+      if (recipients.length === 0) {
+        res.status(400).json({ error: 'No Flock subscribers yet to send this email to.' });
+        return;
+      }
+    }
+
+    // Save latest edits before sending
+    db = {
+      ...db,
+      weeklyDigest: {
+        ...digest,
+        currentDraft: incomingDraft,
+      },
+    };
+    saveDatabase(db);
+
+    const result = await sendDigestEmails({
+      draft: incomingDraft,
+      recipients,
+      trigger: 'manual',
+      hubUrl: resolveHubBaseUrl(req),
+    });
+
+    res.json({
+      ok: result.sentCount > 0,
+      sentCount: result.sentCount,
+      failedCount: result.failedCount,
+      history: ensureWeeklyDigestConfig().history,
+      schedule: ensureWeeklyDigestConfig().schedule,
+      entry: result.entry,
+    });
+  });
+
+  // Public signed one-click unsubscribe link for weekly Flock emails
+  app.get('/api/unsubscribe', (req, res) => {
+    const token = typeof req.query.token === 'string' ? req.query.token : '';
+    const email = verifyUnsubscribeToken(token);
+    if (!email) {
+      res.status(400).send(`<!doctype html>
+<html>
+  <head><meta charset="utf-8" /><title>Invalid Unsubscribe Link</title></head>
+  <body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#141a0f;color:#eef2e6;font-family:-apple-system,BlinkMacSystemFont,sans-serif;">
+    <div style="max-width:420px;padding:28px;border:1px solid #354229;border-radius:16px;background:#1d2516;text-align:center;">
+      <h1 style="margin:0 0 10px;font-size:20px;">Link Expired or Invalid</h1>
+      <p style="margin:0;font-size:14px;color:#b8c99d;">We couldn't verify that unsubscribe link. Reply to any Flock email and we'll remove your address right away.</p>
+    </div>
+  </body>
+</html>`);
+      return;
+    }
+
+    const prev = db.portfolio.analytics.subscribers;
+    const next = prev.filter((s) => s.email.toLowerCase() !== email);
+    if (next.length !== prev.length) {
+      db = {
+        ...db,
+        portfolio: {
+          ...db.portfolio,
+          analytics: {
+            ...db.portfolio.analytics,
+            subscribers: next,
+          },
+        },
+      };
+      saveDatabase(db);
+    }
+
+    res.status(200).send(`<!doctype html>
+<html>
+  <head><meta charset="utf-8" /><title>Unsubscribed — Coco the Birb</title></head>
+  <body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#141a0f;color:#eef2e6;font-family:-apple-system,BlinkMacSystemFont,sans-serif;">
+    <div style="max-width:420px;padding:28px;border:1px solid #354229;border-radius:16px;background:#1d2516;text-align:center;">
+      <h1 style="margin:0 0 10px;font-size:20px;">You're unsubscribed</h1>
+      <p style="margin:0 0 18px;font-size:14px;color:#b8c99d;">You won't receive any more weekly Flock check-in emails. Happy chirps anytime you visit Coco &amp; Mico again!</p>
+      <a href="/" style="display:inline-block;padding:10px 18px;border-radius:999px;background:#dde6c9;color:#1a2113;text-decoration:none;font-size:13px;font-weight:600;">Back to Bio Hub</a>
+    </div>
+  </body>
+</html>`);
   });
 
   // Public write-only analytics ingestion (visitors record views/clicks without seeing insights)
@@ -1742,6 +2553,98 @@ async function startServer() {
     res.json({ ok: true, message: 'Subscribed to Coco the Birb updates.' });
   });
 
+  // Public sponsor & collab inquiry endpoint (strictly validated & rate-limited)
+  app.post('/api/collab-inquiry', (req, res) => {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    if (!checkCollabRateLimit(clientIp)) {
+      res.status(429).json({ error: 'Too many inquiries sent recently. Please try again in a few minutes.' });
+      return;
+    }
+
+    const validation = validateCollabInquiryInput(req.body as Record<string, unknown>);
+    if (!validation.ok) {
+      res.status(400).json({ error: validation.error });
+      return;
+    }
+
+    const currentInquiries = db.portfolio.analytics.collabInquiries ?? [];
+    if (currentInquiries.length >= 1000) {
+      res.status(503).json({ error: 'Inquiry inbox capacity reached. Please email directly.' });
+      return;
+    }
+
+    const entry = {
+      id: `inq-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      ...validation.data,
+      submittedAt: new Date().toISOString(),
+      status: 'new' as const,
+    };
+
+    db = {
+      ...db,
+      portfolio: {
+        ...db.portfolio,
+        analytics: {
+          ...db.portfolio.analytics,
+          collabInquiries: [entry, ...currentInquiries],
+        },
+      },
+    };
+    saveDatabase(db);
+
+    res.status(201).json({
+      ok: true,
+      message: 'Thanks for reaching out! Your collab inquiry is saved for Coco the Birb.',
+      id: entry.id,
+    });
+  });
+
+  // Owner-only: mark a collab inquiry reviewed or remove it
+  app.patch('/api/owner/collab-inquiries/:id', requireOwner, (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const nextStatus: 'new' | 'reviewed' =
+      req.body?.status === 'reviewed' ? 'reviewed' : 'new';
+    const existing = db.portfolio.analytics.collabInquiries ?? [];
+    const found = existing.some((item) => item.id === id);
+    if (!found) {
+      res.status(404).json({ error: 'Inquiry not found.' });
+      return;
+    }
+    const updated = existing.map((item) =>
+      item.id === id ? { ...item, status: nextStatus } : item,
+    );
+    db = {
+      ...db,
+      portfolio: {
+        ...db.portfolio,
+        analytics: {
+          ...db.portfolio.analytics,
+          collabInquiries: updated,
+        },
+      },
+    };
+    saveDatabase(db);
+    res.json({ ok: true, collabInquiries: updated });
+  });
+
+  app.delete('/api/owner/collab-inquiries/:id', requireOwner, (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const existing = db.portfolio.analytics.collabInquiries ?? [];
+    const updated = existing.filter((item) => item.id !== id);
+    db = {
+      ...db,
+      portfolio: {
+        ...db.portfolio,
+        analytics: {
+          ...db.portfolio.analytics,
+          collabInquiries: updated,
+        },
+      },
+    };
+    saveDatabase(db);
+    res.json({ ok: true, collabInquiries: updated });
+  });
+
   // Owner-only private analytics & insights
   app.get('/api/analytics', requireOwner, (_req, res) => {
     res.json({
@@ -1754,6 +2657,7 @@ async function startServer() {
   app.post('/api/analytics/reset', requireOwner, (_req, res) => {
     const cleared = resetAnalyticsCounters(db.portfolio);
     cleared.analytics.subscribers = db.portfolio.analytics.subscribers;
+    cleared.analytics.collabInquiries = db.portfolio.analytics.collabInquiries ?? [];
     db = { ...db, portfolio: cleared };
     saveDatabase(db);
     res.json(db.portfolio);

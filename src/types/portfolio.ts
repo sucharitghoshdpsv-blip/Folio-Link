@@ -121,6 +121,23 @@ export interface SubscriberEntry {
   subscribedAt: string;
 }
 
+export type CollabInquiryType =
+  | 'short-reel'
+  | 'video-integration'
+  | 'product-feature'
+  | 'ambassador';
+
+export interface CollabInquiryEntry {
+  id: string;
+  brandName: string;
+  contactEmail: string;
+  collabType: CollabInquiryType;
+  budgetRange: string;
+  message: string;
+  submittedAt: string;
+  status: 'new' | 'reviewed';
+}
+
 export interface AnalyticsState {
   totalViews: number;
   qrScans: number;
@@ -128,6 +145,7 @@ export interface AnalyticsState {
   referrers: Record<string, number>;
   dailyHistory: DailyMetricPoint[];
   subscribers: SubscriberEntry[];
+  collabInquiries?: CollabInquiryEntry[];
 }
 
 export interface YoutubeSyncConfig {
@@ -215,6 +233,59 @@ export interface CreatorInsightsConfig {
   instagramGraphConfig?: InstagramGraphConfig;
 }
 
+export type GalleryBirdTag = 'coco' | 'mico' | 'duo';
+
+export interface GalleryPhoto {
+  id: string;
+  title: string;
+  caption: string;
+  imageUrl: string;
+  birdTag: GalleryBirdTag;
+  dateLabel?: string;
+  objectPosition?: string;
+  likes: number;
+  visible: boolean;
+  createdAt: string;
+}
+
+export interface WeeklyDigestDraft {
+  subject: string;
+  previewText: string;
+  wellbeingParagraph: string;
+  videoUpdateParagraph: string;
+  closingParagraph: string;
+  highlightedVideoTitles: string[];
+  generatedAt: string;
+  generatedBy: 'ai' | 'manual';
+}
+
+export interface WeeklyDigestSchedule {
+  enabled: boolean;
+  autoSend: boolean;
+  dayOfWeek: number; // 0 = Sunday .. 6 = Saturday (UTC)
+  hourUtc: number; // 0 .. 23
+  senderName: string;
+  customNote: string;
+  lastRunAt: string | null;
+  lastSentAt: string | null;
+}
+
+export interface WeeklyDigestHistoryEntry {
+  id: string;
+  subject: string;
+  status: 'sent' | 'draft_ready' | 'failed';
+  recipientCount: number;
+  trigger: 'scheduled' | 'manual';
+  createdAt: string;
+  error?: string;
+}
+
+export interface WeeklyDigestConfig {
+  schedule: WeeklyDigestSchedule;
+  currentDraft: WeeklyDigestDraft | null;
+  history: WeeklyDigestHistoryEntry[];
+}
+
 export interface PortfolioState {
   version: number;
   theme: ThemeId;
@@ -223,6 +294,7 @@ export interface PortfolioState {
   profile: PortfolioProfile;
   links: PortfolioLink[];
   socials: SocialAccount[];
+  galleryPhotos?: GalleryPhoto[];
   customDomain: CustomDomainConfig;
   security: PasswordProtectionConfig;
   seo: SeoConfig;
@@ -240,6 +312,7 @@ export interface PublicPortfolioPayload {
   profile: PortfolioProfile;
   links: Array<Omit<PortfolioLink, 'clicks'>>;
   socials: Array<Omit<SocialAccount, 'clicks'>>;
+  galleryPhotos?: GalleryPhoto[];
   customDomain: CustomDomainConfig;
   security: PasswordProtectionConfig;
   seo: SeoConfig;

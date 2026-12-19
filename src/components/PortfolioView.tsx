@@ -8,6 +8,7 @@ import {
   Link2,
   Lock,
   Mail,
+  Play,
   QrCode,
   RefreshCw,
   Unlock,
@@ -16,6 +17,7 @@ import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import QRCode from 'qrcode';
 import { ProfileCard } from '@/components/ui/profile-card';
 import { CocoScrollHero } from './CocoScrollHero';
+import { CocoMicoGallery } from './CocoMicoGallery';
 import { ThemeTokens } from '../data/themes';
 import {
   DeviceViewport,
@@ -27,11 +29,13 @@ import {
 } from '../types/portfolio';
 import { buildShareUrl } from '../utils/domain';
 import { sanitizeHrefUrl, sanitizeSafeAssetUrl } from '../utils/linkExtractor';
+import { isCollabKitLink } from '../utils/collabKit';
 import {
   buildSocialHoverProfileData,
   supportsSocialHoverPopup,
 } from '../utils/socialHover';
 import { resolveSocialFollowerDisplay } from '../utils/socialSync';
+import { parseYoutubeEmbedInfo } from '../utils/youtubeEmbed';
 import { SocialPlatformIcon } from './SocialIcons';
 
 interface PortfolioViewProps {
@@ -46,6 +50,9 @@ interface PortfolioViewProps {
   onSocialClick: (social: SocialAccount) => void;
   onSubscribeEmail?: (email: string) => Promise<{ ok: boolean; message: string }>;
   onRefreshYoutube?: () => Promise<{ ok: boolean; message: string }>;
+  onOpenCollabKit?: () => void;
+  onReactGalleryPhoto?: (photoId: string, action: 'like' | 'unlike') => Promise<void>;
+  onOpenManageGallery?: () => void;
 }
 
 const CATEGORY_FILTERS: Array<{ id: 'all' | 'video' | 'social' | 'other'; label: string }> = [
@@ -77,6 +84,9 @@ export function PortfolioView({
   onSocialClick,
   onSubscribeEmail,
   onRefreshYoutube,
+  onOpenCollabKit,
+  onReactGalleryPhoto,
+  onOpenManageGallery,
 }: PortfolioViewProps) {
   const [filter, setFilter] = useState<'all' | 'video' | 'social' | 'other'>('all');
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
@@ -470,7 +480,9 @@ export function PortfolioView({
                     return (
                       <div
                         key={social.id}
-                        className={`relative ${isHovered ? 'z-40' : 'z-10 hover:z-30'}`}
+                        className={`relative ${
+                          enabledSocials.length % 2 === 1 ? 'last:col-span-2 sm:last:col-span-1' : ''
+                        } ${isHovered ? 'z-40' : 'z-10 hover:z-30'}`}
                         onMouseEnter={(e) => {
                           if (hasHoverPopup) {
                             openSocialHover(social.id, e.currentTarget);
@@ -662,9 +674,20 @@ export function PortfolioView({
 
                 {state.profile.contactEmail && (
                   <div>
-                    <p className={`mb-2 text-xs font-medium ${palette.textSecondary}`}>
-                      Direct Contact
-                    </p>
+                    <div className="mb-2 flex items-center justify-between gap-2">
+                      <p className={`text-xs font-medium ${palette.textSecondary}`}>
+                        Direct Contact
+                      </p>
+                      {onOpenCollabKit && (
+                        <button
+                          type="button"
+                          onClick={onOpenCollabKit}
+                          className={`text-xs font-medium hover:underline ${palette.accentText}`}
+                        >
+                          Collab Kit
+                        </button>
+                      )}
+                    </div>
                     <div
                       className={`flex items-center justify-between gap-2 border px-3 py-2 text-xs ${palette.surfaceSubtle} ${palette.border} ${theme.radiusClass}`}
                     >
@@ -679,7 +702,7 @@ export function PortfolioView({
                         type="button"
                         onClick={handleCopyEmail}
                         aria-label="Copy contact email"
-                        className={`flex h-7 w-7 shrink-0 items-center justify-center border ${palette.surface} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
+                        className={`flex h-9 w-9 sm:h-7 sm:w-7 shrink-0 items-center justify-center border ${palette.surface} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
                       >
                         {copiedEmail ? (
                           <Check className="h-3.5 w-3.5" aria-hidden="true" />
@@ -712,7 +735,7 @@ export function PortfolioView({
                     role="tab"
                     aria-selected={isSelected}
                     onClick={() => setFilter(cat.id)}
-                    className={`px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors duration-150 ${theme.radiusClass} ${
+                    className={`min-h-[38px] px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors duration-150 ${theme.radiusClass} ${
                       isSelected
                         ? `${palette.surface} ${palette.textPrimary}`
                         : `${palette.textSecondary} hover:opacity-80`
@@ -731,7 +754,7 @@ export function PortfolioView({
                   onClick={handleRefreshShortsClick}
                   disabled={refreshingShorts}
                   aria-busy={refreshingShorts}
-                  className={`inline-flex items-center gap-1.5 border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-0.5 disabled:opacity-60 ${palette.surface} ${palette.border} ${palette.linkHoverClass} ${palette.textPrimary} ${theme.radiusClass}`}
+                  className={`inline-flex min-h-[38px] items-center gap-1.5 border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-0.5 disabled:opacity-60 ${palette.surface} ${palette.border} ${palette.linkHoverClass} ${palette.textPrimary} ${theme.radiusClass}`}
                 >
                   <RefreshCw
                     className={`h-3.5 w-3.5 ${palette.accentText} ${refreshingShorts ? 'animate-spin' : ''}`}
@@ -783,17 +806,26 @@ export function PortfolioView({
                       className={`group block w-full overflow-hidden ${theme.cardBorderWidthClass} text-left transition-[border-color,box-shadow,background-color] duration-200 ${palette.surface} ${palette.border} ${palette.linkHoverClass} ${theme.radiusClass} ${theme.cardShadowClass}`}
                     >
                       <div className={isForcedMobile ? 'flex flex-col' : 'grid grid-cols-1 md:grid-cols-12'}>
-                        <div className={`aspect-[16/9] w-full overflow-hidden ${isForcedMobile ? '' : 'md:col-span-7'}`}>
+                        <div className={`relative aspect-[16/9] w-full overflow-hidden ${isForcedMobile ? '' : 'md:col-span-7'}`}>
                           {!failedImages[lead.id] && lead.thumbnail && sanitizeSafeAssetUrl(lead.thumbnail) ? (
-                            <img
-                              src={sanitizeSafeAssetUrl(lead.thumbnail)!}
-                              alt={lead.title}
-                              referrerPolicy="no-referrer"
-                              onError={() =>
-                                setFailedImages((prev) => ({ ...prev, [lead.id]: true }))
-                              }
-                              className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
-                            />
+                            <>
+                              <img
+                                src={sanitizeSafeAssetUrl(lead.thumbnail)!}
+                                alt={lead.title}
+                                referrerPolicy="no-referrer"
+                                onError={() =>
+                                  setFailedImages((prev) => ({ ...prev, [lead.id]: true }))
+                                }
+                                className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
+                              />
+                              {parseYoutubeEmbedInfo(lead.url) && (
+                                <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/20 transition-colors duration-200 group-hover:bg-black/30">
+                                  <span className="flex h-12 w-12 items-center justify-center rounded-full border border-white/40 bg-black/60 text-white backdrop-blur-sm transition-transform duration-200 group-hover:scale-110">
+                                    <Play className="h-5 w-5 translate-x-0.5 fill-current" aria-hidden="true" />
+                                  </span>
+                                </div>
+                              )}
+                            </>
                           ) : (
                             <div
                               className={`flex h-full w-full items-center justify-center p-6 ${palette.surfaceSubtle}`}
@@ -863,20 +895,29 @@ export function PortfolioView({
                           onClick={() => onOpenLink(item)}
                           className={`group flex flex-col overflow-hidden ${theme.cardBorderWidthClass} text-left transition-[border-color,box-shadow,background-color] duration-200 ${palette.surface} ${palette.border} ${palette.linkHoverClass} ${theme.radiusClass} ${theme.cardShadowClass}`}
                         >
-                          <div className="aspect-[4/3] w-full overflow-hidden">
+                          <div className="relative aspect-[4/3] w-full overflow-hidden">
                             {!failedImages[item.id] && item.thumbnail && sanitizeSafeAssetUrl(item.thumbnail) ? (
-                              <img
-                                src={sanitizeSafeAssetUrl(item.thumbnail)!}
-                                alt={item.title}
-                                referrerPolicy="no-referrer"
-                                onError={() =>
-                                  setFailedImages((prev) => ({
-                                    ...prev,
-                                    [item.id]: true,
-                                  }))
-                                }
-                                className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
-                              />
+                              <>
+                                <img
+                                  src={sanitizeSafeAssetUrl(item.thumbnail)!}
+                                  alt={item.title}
+                                  referrerPolicy="no-referrer"
+                                  onError={() =>
+                                    setFailedImages((prev) => ({
+                                      ...prev,
+                                      [item.id]: true,
+                                    }))
+                                  }
+                                  className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
+                                />
+                                {parseYoutubeEmbedInfo(item.url) && (
+                                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/15 transition-colors duration-200 group-hover:bg-black/30">
+                                    <span className="flex h-11 w-11 items-center justify-center rounded-full border border-white/40 bg-black/60 text-white backdrop-blur-sm transition-transform duration-200 group-hover:scale-110">
+                                      <Play className="h-4 w-4 translate-x-0.5 fill-current" aria-hidden="true" />
+                                    </span>
+                                  </div>
+                                )}
+                              </>
                             ) : (
                               <div
                                 className={`flex h-full w-full items-center justify-center p-4 ${palette.surfaceSubtle}`}
@@ -905,7 +946,7 @@ export function PortfolioView({
                             <div
                               className={`mt-4 flex items-center justify-between text-xs font-medium ${palette.accentText}`}
                             >
-                              <span>Open Link</span>
+                              <span>{parseYoutubeEmbedInfo(item.url) ? 'Play Short' : 'Open Link'}</span>
                               <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
                             </div>
                           </div>
@@ -934,7 +975,7 @@ export function PortfolioView({
                         <div className="flex min-w-0 items-center gap-3.5">
                           {item.thumbnail && !failedImages[item.id] && sanitizeSafeAssetUrl(item.thumbnail) && (
                             <div
-                              className={`hidden sm:block h-14 w-24 shrink-0 overflow-hidden border ${palette.surfaceSubtle} ${palette.border} ${theme.radiusClass}`}
+                              className={`relative hidden sm:block h-14 w-24 shrink-0 overflow-hidden border ${palette.surfaceSubtle} ${palette.border} ${theme.radiusClass}`}
                             >
                               <img
                                 src={sanitizeSafeAssetUrl(item.thumbnail)!}
@@ -948,13 +989,22 @@ export function PortfolioView({
                                 }
                                 className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
                               />
+                              {parseYoutubeEmbedInfo(item.url) && (
+                                <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/25 text-white">
+                                  <Play className="h-4 w-4 translate-x-0.5 fill-current" aria-hidden="true" />
+                                </span>
+                              )}
                             </div>
                           )}
                           <div className="min-w-0">
                             <div
                               className={`flex flex-wrap items-center gap-2 text-xs ${palette.textSecondary}`}
                             >
-                              <span>{item.metricLabel || item.category}</span>
+                              <span>
+                                {isCollabKitLink(item)
+                                  ? 'Media Kit & Inquiry Form'
+                                  : item.metricLabel || item.category}
+                              </span>
                               {item.year && (
                                 <>
                                   <span aria-hidden="true">·</span>
@@ -1011,6 +1061,19 @@ export function PortfolioView({
             </>
           )}
         </section>
+
+        {/* Interactive Coco & Mico Photo Gallery */}
+        {onReactGalleryPhoto && (
+          <CocoMicoGallery
+            photos={state.galleryPhotos ?? []}
+            theme={theme}
+            darkMode={state.darkMode}
+            isOwner={isOwner}
+            forcedMobile={isForcedMobile}
+            onReactPhoto={onReactGalleryPhoto}
+            onOpenManageGallery={onOpenManageGallery}
+          />
+        )}
 
         {/* Merged Clean QR Card (hover for OpenGraph Social Preview) + End-of-Page Website Link Copy */}
         <section

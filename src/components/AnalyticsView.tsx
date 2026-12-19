@@ -19,6 +19,7 @@ import {
   Share2,
   ShieldCheck,
   Sparkles,
+  Trash2,
   TrendingUp,
   Users,
 } from 'lucide-react';
@@ -33,6 +34,7 @@ import {
   WorkspaceTab,
 } from '../types/portfolio';
 import { exportAnalyticsCsv } from '../utils/analytics';
+import { COLLAB_TYPE_OPTIONS } from '../utils/collabKit';
 import { sanitizeHrefUrl } from '../utils/linkExtractor';
 import {
   ALL_SAMPLE_ON_FLAGS,
@@ -410,6 +412,7 @@ export function AnalyticsView({
         <MessagingPanel
           state={state}
           theme={theme}
+          ownerToken={ownerToken}
           onOpenContactsInsights={() => {
             setAdminSection('insights');
             setSubView('contacts');
@@ -1484,6 +1487,134 @@ export function AnalyticsView({
                       onAsk={handleAskPrompt}
                     />
                   </div>
+                </div>
+              )}
+
+              {showCard('contacts') && (
+                <div
+                  className={`lg:col-span-12 border p-5 ${palette.surface} ${palette.border} ${theme.radiusClass}`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <MessageSquarePlus className={`h-4 w-4 ${palette.accentText}`} aria-hidden="true" />
+                      <h2 className={`text-base font-semibold ${palette.textPrimary}`}>
+                        Collab Inquiries
+                      </h2>
+                    </div>
+                    <span className={`text-xs tabular-nums ${palette.textSecondary}`}>
+                      {(state.analytics.collabInquiries ?? []).length} total
+                    </span>
+                  </div>
+
+                  {(state.analytics.collabInquiries ?? []).length === 0 ? (
+                    <div
+                      className={`mt-4 border border-dashed p-6 text-center ${palette.surfaceSubtle} ${palette.border} ${theme.radiusClass}`}
+                    >
+                      <p className={`text-xs font-semibold ${palette.textPrimary}`}>
+                        No collab pitches yet
+                      </p>
+                      <p className={`mt-1 text-xs ${palette.textSecondary}`}>
+                        Submissions from the Bio Hub Collab Kit inquiry form appear here privately.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className={`mt-4 divide-y text-xs ${palette.border}`}>
+                      {(state.analytics.collabInquiries ?? []).map((inq) => {
+                        const formatLabel =
+                          COLLAB_TYPE_OPTIONS.find((o) => o.id === inq.collabType)?.label ??
+                          inq.collabType;
+                        return (
+                          <div key={inq.id} className="py-3.5 first:pt-1 last:pb-1 space-y-2">
+                            <div className="flex flex-wrap items-start justify-between gap-2">
+                              <div>
+                                <p className={`text-sm font-semibold ${palette.textPrimary}`}>
+                                  {inq.brandName}
+                                </p>
+                                <p className={`mt-0.5 text-[11px] ${palette.textSecondary}`}>
+                                  <a
+                                    href={`mailto:${inq.contactEmail}`}
+                                    className="font-mono hover:underline"
+                                  >
+                                    {inq.contactEmail}
+                                  </a>
+                                  {' · '}
+                                  <span>{formatLabel}</span>
+                                  {' · '}
+                                  <span>{inq.budgetRange}</span>
+                                  {' · '}
+                                  <span className={inq.status === 'new' ? palette.accentText : palette.textSecondary}>
+                                    {inq.status === 'new' ? 'New' : 'Reviewed'}
+                                  </span>
+                                </p>
+                              </div>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const nextStatus = inq.status === 'new' ? 'reviewed' : 'new';
+                                    const res = await fetch(`/api/owner/collab-inquiries/${encodeURIComponent(inq.id)}`, {
+                                      method: 'PATCH',
+                                      headers: {
+                                        'Content-Type': 'application/json',
+                                        Authorization: `Bearer ${ownerToken}`,
+                                      },
+                                      body: JSON.stringify({ status: nextStatus }),
+                                    });
+                                    if (res.ok) {
+                                      const data = (await res.json()) as {
+                                        collabInquiries: PortfolioState['analytics']['collabInquiries'];
+                                      };
+                                      onUpdateState((prev) => ({
+                                        ...prev,
+                                        analytics: {
+                                          ...prev.analytics,
+                                          collabInquiries: data.collabInquiries,
+                                        },
+                                      }));
+                                    }
+                                  }}
+                                  className={`border px-2.5 py-1 text-[11px] font-medium ${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
+                                >
+                                  {inq.status === 'new' ? 'Mark Reviewed' : 'Reopen'}
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Delete inquiry from ${inq.brandName}`}
+                                  onClick={async () => {
+                                    const res = await fetch(`/api/owner/collab-inquiries/${encodeURIComponent(inq.id)}`, {
+                                      method: 'DELETE',
+                                      headers: { Authorization: `Bearer ${ownerToken}` },
+                                    });
+                                    if (res.ok) {
+                                      const data = (await res.json()) as {
+                                        collabInquiries: PortfolioState['analytics']['collabInquiries'];
+                                      };
+                                      onUpdateState((prev) => ({
+                                        ...prev,
+                                        analytics: {
+                                          ...prev.analytics,
+                                          collabInquiries: data.collabInquiries,
+                                        },
+                                      }));
+                                    }
+                                  }}
+                                  className={`flex h-7 w-7 items-center justify-center border text-rose-600 dark:text-rose-400 ${palette.surfaceSubtle} ${palette.border} ${theme.radiusClass}`}
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                </button>
+                              </div>
+                            </div>
+                            <p className={`text-xs leading-relaxed whitespace-pre-wrap ${palette.textPrimary}`}>
+                              {inq.message}
+                            </p>
+                            <p className={`font-mono text-[10px] ${palette.textSecondary}`}>
+                              Submitted {new Date(inq.submittedAt).toLocaleString()}
+                            </p>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
             </div>

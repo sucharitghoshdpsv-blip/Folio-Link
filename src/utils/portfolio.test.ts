@@ -216,6 +216,15 @@ test('YouTube feed parser and weekly merge update recent Shorts and 1 video whil
   // Manual links remain preserved
   assert.ok(merged.some((l) => l.id === 'link-coco-linkme'));
   assert.ok(merged.some((l) => l.id === 'link-coco-collabs'));
+
+  // Empty RSS Shorts list must NEVER wipe out existing Shorts
+  const preservedAfterEmptyRss = mergeWeeklyYoutubeLinks(SEED_PORTFOLIO_STATE.links, {
+    latestVideo: entries[1],
+    recentShorts: [],
+    nowIso: '2026-12-19T08:00:00.000Z',
+  });
+  const preservedShorts = preservedAfterEmptyRss.filter((l) => l.sourceTag === 'recent-short');
+  assert.equal(preservedShorts.length, 4);
 });
 
 import {

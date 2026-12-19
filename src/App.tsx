@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import Velaris from '@/components/ui/velaris';
 import { AnalyticsView } from './components/AnalyticsView';
-import { CustomizeView } from './components/CustomizeView';
+import { CollabKitModal } from './components/CollabKitModal';
+import { CustomizeView, type StudioSection } from './components/CustomizeView';
 import { LinkActionModal } from './components/LinkActionModal';
 import { OwnerAuthModal } from './components/OwnerAuthModal';
 import { PasswordGate } from './components/PasswordGate';
@@ -11,6 +12,7 @@ import { TopBar } from './components/TopBar';
 import { SEED_PORTFOLIO_STATE } from './data/seedPortfolio';
 import { getVelarisPalette, PORTFOLIO_THEMES } from './data/themes';
 import {
+  type CollabInquiryType,
   DeviceViewport,
   OwnerSessionStatus,
   PortfolioLink,
@@ -21,6 +23,8 @@ import {
   WorkspaceTab,
   type YoutubeSyncConfig,
 } from './types/portfolio';
+import { isCollabKitLink } from './utils/collabKit';
+import { SEED_GALLERY_PHOTOS } from './utils/galleryAndDigest';
 import {
   detectDeviceCategory,
   recordLinkClick,
@@ -51,6 +55,7 @@ function hydratePublicState(payload: PublicPortfolioPayload): PortfolioState {
     },
     youtubeSync: payload.youtubeSync ?? SEED_PORTFOLIO_STATE.youtubeSync,
     publicSocialStats: payload.publicSocialStats ?? [],
+    galleryPhotos: payload.galleryPhotos ?? structuredClone(SEED_GALLERY_PHOTOS),
   };
 }
 
@@ -81,7 +86,10 @@ export default function App() {
   const [authModalOpen, setAuthModalOpen] = useState(false);
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>(WorkspaceTab.Portfolio);
+  const [customizeInitialSection, setCustomizeInitialSection] =
+    useState<StudioSection>('links');
   const [selectedLink, setSelectedLink] = useState<PortfolioLink | null>(null);
+  const [collabModalOpen, setCollabModalOpen] = useState(false);
   const [unlockedLinkIds, setUnlockedLinkIds] = useState<string[]>([]);
   const [sessionUnlocked, setSessionUnlocked] = useState(false);
   const [manualLockPreview, setManualLockPreview] = useState(false);
@@ -253,6 +261,7 @@ export default function App() {
           prev.publicSocialStats?.length
             ? prev.publicSocialStats
             : prev.insightsConfig?.liveSocialMetrics?.platforms ?? [],
+        galleryPhotos: (prev.galleryPhotos ?? []).filter((p) => p.visible !== false),
       }),
     );
   }
@@ -323,6 +332,10 @@ export default function App() {
         setState((prev) => recordLinkClick(prev, link.id));
       }
     }
+    if (isCollabKitLink(link) && (!link.isProtected || unlockedLinkIds.includes(link.id))) {
+      setCollabModalOpen(true);
+      return;
+    }
     setSelectedLink(link);
   }
 
@@ -379,6 +392,40 @@ export default function App() {
     }
   }
 
+  async function handleSubmitCollabInquiry(payload: {
+    brandName: string;
+    contactEmail: string;
+    collabType: CollabInquiryType;
+    budgetRange: string;
+    message: string;
+  }): Promise<{ ok: boolean; message: string }> {
+    try {
+      const res = await fetch('/api/collab-inquiry', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json()) as { ok?: boolean; message?: string; error?: string };
+      if (!res.ok) {
+        return { ok: false, message: data.error || 'Could not send inquiry.' };
+      }
+      if (isOwner) {
+        const ownerRes = await fetch('/api/owner/portfolio', {
+          headers: { Authorization: `Bearer ${ownerToken}` },
+        });
+        if (ownerRes.ok) {
+          setState((await ownerRes.json()) as PortfolioState);
+        }
+      }
+      return {
+        ok: true,
+        message: data.message || 'Your collab inquiry has been sent to Coco the Birb.',
+      };
+    } catch {
+      return { ok: false, message: 'Network error. Please try again.' };
+    }
+  }
+
   async function handleRefreshYoutube(): Promise<{ ok: boolean; message: string }> {
     try {
       const headers: Record<string, string> = {};
@@ -409,10 +456,47 @@ export default function App() {
       const vidPart = data.hasVideo ? ' & 1 weekly video' : '';
       return {
         ok: true,
-        message: `Synced ${shortsNum} recent Shorts${vidPart} from @Coco_the_birb.`,
+        message:
+          shortsNum === 0
+            ? `Kept your existing Shorts${vidPart ? ' & refreshed 1 weekly video' : ''} from @Coco_the_birb.`
+            : `Synced ${shortsNum} recent Shorts${vidPart} from @Coco_the_birb.`,
       };
     } catch {
       return { ok: false, message: 'Could not reach YouTube feed right now.' };
+    }
+  }
+
+  async function handleReactGalleryPhoto(
+    photoId: string,
+    action: 'like' | 'unlike',
+  ): Promise<void> {
+    setState((prev) => ({
+      ...prev,
+      galleryPhotos: (prev.galleryPhotos ?? []).map((p) =>
+        p.id === photoId
+          ? { ...p, likes: Math.max(0, p.likes + (action === 'unlike' ? -1 : 1)) }
+          : p,
+      ),
+    }));
+    try {
+      const res = await fetch(`/api/gallery/${encodeURIComponent(photoId)}/like`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { id?: string; likes?: number };
+        if (typeof data.likes === 'number') {
+          setState((prev) => ({
+            ...prev,
+            galleryPhotos: (prev.galleryPhotos ?? []).map((p) =>
+              p.id === photoId ? { ...p, likes: data.likes! } : p,
+            ),
+          }));
+        }
+      }
+    } catch {
+      // Keep optimistic update on transient network error
     }
   }
 
@@ -463,6 +547,12 @@ export default function App() {
                 onSocialClick={handleSocialClick}
                 onSubscribeEmail={handleSubscribeEmail}
                 onRefreshYoutube={handleRefreshYoutube}
+                onOpenCollabKit={() => setCollabModalOpen(true)}
+                onReactGalleryPhoto={handleReactGalleryPhoto}
+                onOpenManageGallery={() => {
+                  setCustomizeInitialSection('gallery');
+                  setActiveTab(WorkspaceTab.Customize);
+                }}
               />
             )}
 
@@ -509,6 +599,7 @@ export default function App() {
                 ownerToken={ownerToken}
                 envPasscodeManaged={ownerSession.envConfigured}
                 unlockedLinkIds={unlockedLinkIds}
+                initialSection={customizeInitialSection}
                 onUpdateState={updatePortfolioAndPersist}
                 onLockNow={() => setManualLockPreview(true)}
                 onSimulateQrScan={async () => {
@@ -547,6 +638,13 @@ export default function App() {
               © 2026 {state.profile.name} ({state.profile.handle})
             </p>
             <div className="flex items-center gap-4">
+              <button
+                type="button"
+                onClick={() => setCollabModalOpen(true)}
+                className={`hover:underline ${palette.textSecondary}`}
+              >
+                Collab Kit
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -588,6 +686,20 @@ export default function App() {
         onUnlockLink={handleUnlockLink}
         theme={activeTheme}
         darkMode={state.darkMode}
+      />
+
+      <CollabKitModal
+        open={collabModalOpen}
+        profile={state.profile}
+        socialMetrics={
+          state.insightsConfig?.liveSocialMetrics?.platforms?.length
+            ? state.insightsConfig.liveSocialMetrics.platforms
+            : state.publicSocialStats
+        }
+        theme={activeTheme}
+        darkMode={state.darkMode}
+        onClose={() => setCollabModalOpen(false)}
+        onSubmitInquiry={handleSubmitCollabInquiry}
       />
 
       <OwnerAuthModal

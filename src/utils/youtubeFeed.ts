@@ -91,6 +91,8 @@ export function mergeWeeklyYoutubeLinks(
   const manualLinks = existingLinks.filter(
     (l) => l.sourceTag !== 'weekly-video' && l.sourceTag !== 'recent-short',
   );
+  const existingWeeklyVideo = existingLinks.find((l) => l.sourceTag === 'weekly-video') ?? null;
+  const existingShorts = existingLinks.filter((l) => l.sourceTag === 'recent-short');
 
   const syncedLinks: PortfolioLink[] = [];
 
@@ -111,30 +113,64 @@ export function mergeWeeklyYoutubeLinks(
       clicks: clickLookup.get(v.url) ?? clickLookup.get(`link-yt-video-${v.videoId}`) ?? 0,
       visible: true,
     });
+  } else if (existingWeeklyVideo) {
+    syncedLinks.push(existingWeeklyVideo);
   }
 
-  options.recentShorts.slice(0, 4).forEach((shortItem, index) => {
-    syncedLinks.push({
-      id: `link-yt-short-${shortItem.videoId}`,
-      title: shortItem.title,
-      subtitle: 'Recent YouTube Short on @Coco_the_birb',
-      url: shortItem.url,
-      category: 'video',
-      featured: index < 2,
-      thumbnail: shortItem.thumbnail,
-      year: shortItem.publishedAt ? shortItem.publishedAt.slice(0, 4) : '2026',
-      metricLabel: `Recent Short · ${formatShortDateLabel(shortItem.publishedAt || options.nowIso)}`,
-      isProtected: false,
-      sourceTag: 'recent-short',
-      clicks:
-        clickLookup.get(shortItem.url) ??
-        clickLookup.get(`link-yt-short-${shortItem.videoId}`) ??
-        0,
-      visible: true,
+  if (options.recentShorts.length > 0) {
+    options.recentShorts.slice(0, 4).forEach((shortItem, index) => {
+      syncedLinks.push({
+        id: `link-yt-short-${shortItem.videoId}`,
+        title: shortItem.title,
+        subtitle: 'Recent YouTube Short on @Coco_the_birb',
+        url: shortItem.url,
+        category: 'video',
+        featured: index < 2,
+        thumbnail: shortItem.thumbnail,
+        year: shortItem.publishedAt ? shortItem.publishedAt.slice(0, 4) : '2026',
+        metricLabel: `Recent Short · ${formatShortDateLabel(shortItem.publishedAt || options.nowIso)}`,
+        isProtected: false,
+        sourceTag: 'recent-short',
+        clicks:
+          clickLookup.get(shortItem.url) ??
+          clickLookup.get(`link-yt-short-${shortItem.videoId}`) ??
+          0,
+        visible: true,
+      });
     });
-  });
+  } else if (existingShorts.length > 0) {
+    // Preserve previously synced Shorts if YouTube RSS is unreachable or returns no Shorts
+    syncedLinks.push(...existingShorts);
+  }
 
   return [...syncedLinks, ...manualLinks];
+}
+
+export function restoreMissingSeedShorts(
+  existingLinks: PortfolioLink[],
+  seedLinks: PortfolioLink[],
+): PortfolioLink[] {
+  const hasShorts = existingLinks.some((l) => l.sourceTag === 'recent-short');
+  if (hasShorts) return existingLinks;
+
+  const seedShorts = seedLinks.filter((l) => l.sourceTag === 'recent-short');
+  if (seedShorts.length === 0) return existingLinks;
+
+  const weeklyIdx = existingLinks.findIndex((l) => l.sourceTag === 'weekly-video');
+  const existingIds = new Set(existingLinks.map((l) => l.id));
+  const additions = seedShorts
+    .filter((s) => !existingIds.has(s.id))
+    .map((s) => structuredClone(s));
+
+  if (additions.length === 0) return existingLinks;
+  if (weeklyIdx >= 0) {
+    return [
+      ...existingLinks.slice(0, weeklyIdx + 1),
+      ...additions,
+      ...existingLinks.slice(weeklyIdx + 1),
+    ];
+  }
+  return [...additions, ...existingLinks];
 }
 
 export function applyYoutubeSyncToState(

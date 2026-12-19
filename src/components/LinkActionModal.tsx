@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowUpRight, Lock, Unlock, X } from 'lucide-react';
+import { ArrowUpRight, Lock, Play, Unlock, X } from 'lucide-react';
 import { ThemeTokens } from '../data/themes';
 import { PortfolioLink } from '../types/portfolio';
 import { verifyPasscode } from '../utils/crypto';
 import { sanitizeHrefUrl, sanitizeSafeAssetUrl } from '../utils/linkExtractor';
+import { parseYoutubeEmbedInfo } from '../utils/youtubeEmbed';
 
 interface LinkActionModalProps {
   link: PortfolioLink | null;
@@ -54,6 +55,13 @@ export function LinkActionModal({
   const needsUnlock = Boolean(link.isProtected && !alreadyUnlocked);
   const safeHref = sanitizeHrefUrl(link.url);
   const safeThumbnail = link.thumbnail ? sanitizeSafeAssetUrl(link.thumbnail) : null;
+  const youtubeEmbed = !needsUnlock ? parseYoutubeEmbedInfo(link.url) : null;
+
+  const modalMaxWidthClass = youtubeEmbed
+    ? youtubeEmbed.isShort
+      ? 'max-w-md'
+      : 'max-w-3xl'
+    : 'max-w-lg';
 
   async function handleUnlockSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -77,39 +85,78 @@ export function LinkActionModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/65 p-3 sm:p-5 backdrop-blur-sm"
       role="dialog"
       aria-modal="true"
       aria-labelledby="link-modal-title"
+      onClick={onClose}
     >
       <div
-        className={`relative w-full max-w-lg ${theme.cardBorderWidthClass} p-6 sm:p-7 ${palette.surface} ${palette.border} ${theme.radiusClass} ${theme.cardShadowClass}`}
+        onClick={(e) => e.stopPropagation()}
+        className={`relative my-auto w-full ${modalMaxWidthClass} max-h-[92svh] overflow-y-auto ${theme.cardBorderWidthClass} p-5 sm:p-6 ${palette.surface} ${palette.border} ${theme.radiusClass} ${theme.cardShadowClass}`}
       >
         <button
           type="button"
           onClick={onClose}
           aria-label="Close modal"
-          className={`absolute right-4 top-4 flex h-9 w-9 items-center justify-center border transition-colors ${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
+          className={`absolute right-4 top-4 flex h-10 w-10 items-center justify-center border transition-colors hover:opacity-80 ${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
         >
           <X className="h-4 w-4" aria-hidden="true" />
         </button>
 
-        <div className="pr-10">
-          <p className={`text-xs font-medium ${palette.textSecondary}`}>
-            {link.category.replace('-', ' ')} {link.year ? `· ${link.year}` : ''}
-          </p>
+        <div className="pr-12">
+          <div className={`flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-medium ${palette.textSecondary}`}>
+            {youtubeEmbed ? (
+              <span className={`inline-flex items-center gap-1 ${palette.accentText}`}>
+                <Play className="h-3 w-3 fill-current" aria-hidden="true" />
+                <span>{youtubeEmbed.isShort ? 'YouTube Short' : 'YouTube Video'}</span>
+              </span>
+            ) : (
+              <span>{link.category.replace('-', ' ')}</span>
+            )}
+            {link.year && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="tabular-nums">{link.year}</span>
+              </>
+            )}
+          </div>
           <h2
             id="link-modal-title"
-            className={`mt-1 text-xl font-semibold tracking-tight ${theme.displayFontClass} ${palette.textPrimary}`}
+            className={`mt-1.5 text-lg sm:text-xl font-semibold tracking-tight ${theme.displayFontClass} ${palette.textPrimary}`}
           >
             {link.title}
           </h2>
-          <p className={`mt-2 text-sm leading-relaxed ${palette.textSecondary}`}>
+          <p className={`mt-1.5 text-sm leading-relaxed ${palette.textSecondary}`}>
             {link.subtitle}
           </p>
         </div>
 
-        {safeThumbnail && !needsUnlock && (
+        {/* Inline YouTube Video / Shorts Player */}
+        {youtubeEmbed && (
+          <div className="mt-5 flex justify-center">
+            <div
+              data-testid="inline-youtube-player"
+              className={`overflow-hidden border bg-black ${palette.border} ${theme.radiusClass} ${
+                youtubeEmbed.isShort
+                  ? 'aspect-[9/16] w-full max-w-[300px] sm:max-w-[320px] max-h-[60svh]'
+                  : 'aspect-video w-full'
+              }`}
+            >
+              <iframe
+                src={youtubeEmbed.embedUrl}
+                title={link.title}
+                className="h-full w-full border-0"
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                referrerPolicy="strict-origin-when-cross-origin"
+                allowFullScreen
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Non-video thumbnail preview */}
+        {!youtubeEmbed && safeThumbnail && !needsUnlock && (
           <div className={`mt-5 overflow-hidden border ${palette.border} ${theme.radiusClass}`}>
             <img
               src={safeThumbnail}
@@ -163,14 +210,14 @@ export function LinkActionModal({
               <button
                 type="button"
                 onClick={onClose}
-                className={`border px-4 py-2 text-xs font-medium ${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
+                className={`min-h-[40px] border px-4 py-2 text-xs font-medium ${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={checking}
-                className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-medium ${theme.radiusClass} ${palette.accentBg} ${palette.accentSolidText}`}
+                className={`inline-flex min-h-[40px] items-center gap-2 px-4 py-2 text-xs font-medium ${theme.radiusClass} ${palette.accentBg} ${palette.accentSolidText}`}
               >
                 <Unlock className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{checking ? 'Checking...' : 'Unlock Link'}</span>
@@ -178,11 +225,13 @@ export function LinkActionModal({
             </div>
           </form>
         ) : (
-          <div className="mt-6 space-y-4">
-            <div className={`border px-3.5 py-2.5 text-xs ${palette.surfaceSubtle} ${palette.border} ${theme.radiusClass}`}>
-              <span className={`block font-medium ${palette.textSecondary}`}>Destination URL</span>
-              <span className={`mt-0.5 block truncate font-mono ${palette.textPrimary}`}>{link.url}</span>
-            </div>
+          <div className="mt-5 space-y-4">
+            {!youtubeEmbed && (
+              <div className={`border px-3.5 py-2.5 text-xs ${palette.surfaceSubtle} ${palette.border} ${theme.radiusClass}`}>
+                <span className={`block font-medium ${palette.textSecondary}`}>Destination URL</span>
+                <span className={`mt-0.5 block truncate font-mono ${palette.textPrimary}`}>{link.url}</span>
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center justify-between gap-3">
               {isOwner ? (
@@ -191,25 +240,25 @@ export function LinkActionModal({
                 </span>
               ) : (
                 <span className={`text-xs ${palette.textSecondary}`}>
-                  Verified link
+                  {youtubeEmbed ? 'Playing inline · Open YouTube if blocked' : 'Verified link'}
                 </span>
               )}
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-2.5">
                 <button
                   type="button"
                   onClick={onClose}
-                  className={`border px-4 py-2 text-xs font-medium ${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
+                  className={`min-h-[40px] border px-4 py-2 text-xs font-medium transition-colors hover:opacity-80 ${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
                 >
                   Close
                 </button>
                 {safeHref ? (
                   <a
-                    href={safeHref}
+                    href={youtubeEmbed ? youtubeEmbed.watchUrl : safeHref}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium ${theme.radiusClass} ${palette.accentBg} ${palette.accentSolidText}`}
+                    className={`inline-flex min-h-[40px] items-center gap-1.5 px-4 py-2 text-xs font-medium whitespace-nowrap ${theme.radiusClass} ${palette.accentBg} ${palette.accentSolidText}`}
                   >
-                    <span>Visit Destination</span>
+                    <span>{youtubeEmbed ? 'Watch on YouTube' : 'Visit Destination'}</span>
                     <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
                   </a>
                 ) : (

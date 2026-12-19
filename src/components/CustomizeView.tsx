@@ -42,6 +42,7 @@ import {
 } from '../utils/domain';
 import { sanitizeHrefUrl, sanitizeSafeAssetUrl } from '../utils/linkExtractor';
 import { PortfolioView } from './PortfolioView';
+import { GalleryManagerPanel } from './GalleryManagerPanel';
 
 interface CustomizeViewProps {
   state: PortfolioState;
@@ -49,12 +50,13 @@ interface CustomizeViewProps {
   ownerToken: string;
   envPasscodeManaged: boolean;
   unlockedLinkIds: string[];
+  initialSection?: StudioSection;
   onUpdateState: (updater: (prev: PortfolioState) => PortfolioState) => void;
   onLockNow: () => void;
   onSimulateQrScan?: () => void;
 }
 
-type StudioSection = 'links' | 'appearance' | 'domain-security' | 'seo';
+export type StudioSection = 'links' | 'gallery' | 'appearance' | 'domain-security' | 'seo';
 
 const DEVICE_FRAMES: Array<{
   id: DeviceViewport;
@@ -74,11 +76,16 @@ export function CustomizeView({
   ownerToken,
   envPasscodeManaged,
   unlockedLinkIds,
+  initialSection = 'links',
   onUpdateState,
   onLockNow,
   onSimulateQrScan,
 }: CustomizeViewProps) {
-  const [section, setSection] = useState<StudioSection>('links');
+  const [section, setSection] = useState<StudioSection>(initialSection);
+
+  useEffect(() => {
+    setSection(initialSection);
+  }, [initialSection]);
   const [previewDevice, setPreviewDevice] = useState<DeviceViewport>(DeviceViewport.Foldable);
   const [copiedQrUrl, setCopiedQrUrl] = useState(false);
   const [qrPngUrl, setQrPngUrl] = useState('');
@@ -556,6 +563,7 @@ export function CustomizeView({
           {(
             [
               { id: 'links', label: 'Link Dropper & Profile' },
+              { id: 'gallery', label: 'Photo Gallery' },
               { id: 'appearance', label: 'Themes & Devices' },
               { id: 'domain-security', label: 'Security & Locks' },
               { id: 'seo', label: 'SEO & Cards' },
@@ -578,6 +586,22 @@ export function CustomizeView({
           ))}
         </div>
       </div>
+
+      {/* Photo Gallery Manager */}
+      {section === 'gallery' && (
+        <GalleryManagerPanel
+          photos={state.galleryPhotos ?? []}
+          theme={theme}
+          darkMode={state.darkMode}
+          ownerToken={ownerToken}
+          onPhotosChange={(nextPhotos) =>
+            onUpdateState((prev) => ({
+              ...prev,
+              galleryPhotos: nextPhotos,
+            }))
+          }
+        />
+      )}
 
       {/* SECTION 1: Link Dropper, Auto-Fill & Profile Editor */}
       {section === 'links' && (
