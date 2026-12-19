@@ -34,6 +34,10 @@ import {
   WorkspaceTab,
 } from '../types/portfolio';
 import { exportAnalyticsCsv } from '../utils/analytics';
+import {
+  deleteCloudCollabInquiry,
+  updateCloudCollabStatus,
+} from '../utils/cloudSync';
 import { COLLAB_TYPE_OPTIONS } from '../utils/collabKit';
 import { sanitizeHrefUrl } from '../utils/linkExtractor';
 import {
@@ -348,7 +352,7 @@ export function AnalyticsView({
     subView === 'overview' || subView === target;
 
   return (
-    <div className={`mx-auto w-full max-w-[1160px] px-4 py-6 sm:px-6 sm:py-8 ${theme.bodyFontClass}`}>
+    <div className={`w-full px-5 py-6 sm:px-6 sm:py-8 ${theme.bodyFontClass}`}>
       {/* Owner Admin Navigation */}
       <nav
         aria-label="Creator Admin Sections"
@@ -1552,25 +1556,37 @@ export function AnalyticsView({
                                   type="button"
                                   onClick={async () => {
                                     const nextStatus = inq.status === 'new' ? 'reviewed' : 'new';
-                                    const res = await fetch(`/api/owner/collab-inquiries/${encodeURIComponent(inq.id)}`, {
-                                      method: 'PATCH',
-                                      headers: {
-                                        'Content-Type': 'application/json',
-                                        Authorization: `Bearer ${ownerToken}`,
+                                    onUpdateState((prev) => ({
+                                      ...prev,
+                                      analytics: {
+                                        ...prev.analytics,
+                                        collabInquiries: (prev.analytics.collabInquiries ?? []).map((item) =>
+                                          item.id === inq.id ? { ...item, status: nextStatus } : item,
+                                        ),
                                       },
-                                      body: JSON.stringify({ status: nextStatus }),
-                                    });
-                                    if (res.ok) {
-                                      const data = (await res.json()) as {
-                                        collabInquiries: PortfolioState['analytics']['collabInquiries'];
-                                      };
-                                      onUpdateState((prev) => ({
-                                        ...prev,
-                                        analytics: {
-                                          ...prev.analytics,
-                                          collabInquiries: data.collabInquiries,
+                                    }));
+                                    void updateCloudCollabStatus(inq.id, nextStatus).catch(() => {});
+                                    if (ownerToken) {
+                                      const res = await fetch(`/api/owner/collab-inquiries/${encodeURIComponent(inq.id)}`, {
+                                        method: 'PATCH',
+                                        headers: {
+                                          'Content-Type': 'application/json',
+                                          Authorization: `Bearer ${ownerToken}`,
                                         },
-                                      }));
+                                        body: JSON.stringify({ status: nextStatus }),
+                                      }).catch(() => null);
+                                      if (res?.ok) {
+                                        const data = (await res.json()) as {
+                                          collabInquiries: PortfolioState['analytics']['collabInquiries'];
+                                        };
+                                        onUpdateState((prev) => ({
+                                          ...prev,
+                                          analytics: {
+                                            ...prev.analytics,
+                                            collabInquiries: data.collabInquiries,
+                                          },
+                                        }));
+                                      }
                                     }
                                   }}
                                   className={`border px-2.5 py-1 text-[11px] font-medium ${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
@@ -1581,21 +1597,33 @@ export function AnalyticsView({
                                   type="button"
                                   aria-label={`Delete inquiry from ${inq.brandName}`}
                                   onClick={async () => {
-                                    const res = await fetch(`/api/owner/collab-inquiries/${encodeURIComponent(inq.id)}`, {
-                                      method: 'DELETE',
-                                      headers: { Authorization: `Bearer ${ownerToken}` },
-                                    });
-                                    if (res.ok) {
-                                      const data = (await res.json()) as {
-                                        collabInquiries: PortfolioState['analytics']['collabInquiries'];
-                                      };
-                                      onUpdateState((prev) => ({
-                                        ...prev,
-                                        analytics: {
-                                          ...prev.analytics,
-                                          collabInquiries: data.collabInquiries,
-                                        },
-                                      }));
+                                    onUpdateState((prev) => ({
+                                      ...prev,
+                                      analytics: {
+                                        ...prev.analytics,
+                                        collabInquiries: (prev.analytics.collabInquiries ?? []).filter(
+                                          (item) => item.id !== inq.id,
+                                        ),
+                                      },
+                                    }));
+                                    void deleteCloudCollabInquiry(inq.id).catch(() => {});
+                                    if (ownerToken) {
+                                      const res = await fetch(`/api/owner/collab-inquiries/${encodeURIComponent(inq.id)}`, {
+                                        method: 'DELETE',
+                                        headers: { Authorization: `Bearer ${ownerToken}` },
+                                      }).catch(() => null);
+                                      if (res?.ok) {
+                                        const data = (await res.json()) as {
+                                          collabInquiries: PortfolioState['analytics']['collabInquiries'];
+                                        };
+                                        onUpdateState((prev) => ({
+                                          ...prev,
+                                          analytics: {
+                                            ...prev.analytics,
+                                            collabInquiries: data.collabInquiries,
+                                          },
+                                        }));
+                                      }
                                     }
                                   }}
                                   className={`flex h-7 w-7 items-center justify-center border text-rose-600 dark:text-rose-400 ${palette.surfaceSubtle} ${palette.border} ${theme.radiusClass}`}

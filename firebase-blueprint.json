@@ -1,0 +1,337 @@
+{
+  "entities": {
+    "PublicHub": {
+      "title": "PublicHub",
+      "description": "Public Bio Hub theme, creator profile, curated links, Shorts, and social channel configuration.",
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "number",
+          "description": "Schema version marker."
+        },
+        "theme": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "darkMode": {
+          "type": "boolean"
+        },
+        "qrColorStyle": {
+          "type": "string",
+          "enum": ["theme", "classic"]
+        },
+        "profile": {
+          "type": "object",
+          "properties": {}
+        },
+        "customDomain": {
+          "type": "object",
+          "properties": {}
+        },
+        "seo": {
+          "type": "object",
+          "properties": {}
+        },
+        "youtubeSync": {
+          "type": "object",
+          "properties": {}
+        },
+        "links": {
+          "type": "array"
+        },
+        "socials": {
+          "type": "array"
+        },
+        "publicSocialStats": {
+          "type": "array"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "version",
+        "theme",
+        "darkMode",
+        "qrColorStyle",
+        "profile",
+        "links",
+        "socials",
+        "ownerUid",
+        "updatedAt"
+      ]
+    },
+    "GalleryPhoto": {
+      "title": "GalleryPhoto",
+      "description": "Individual Coco or Mico photo card in the photo gallery.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "caption": {
+          "type": "string",
+          "maxLength": 260
+        },
+        "imageUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "birdTag": {
+          "type": "string",
+          "enum": ["coco", "mico", "duo"]
+        },
+        "dateLabel": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "objectPosition": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "likes": {
+          "type": "number"
+        },
+        "visible": {
+          "type": "boolean"
+        },
+        "sortOrder": {
+          "type": "number"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "caption",
+        "imageUrl",
+        "birdTag",
+        "dateLabel",
+        "likes",
+        "visible",
+        "sortOrder",
+        "ownerUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Subscriber": {
+      "title": "Subscriber",
+      "description": "PII-isolated Flock email subscriber entry.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 254,
+          "pattern": "^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$"
+        },
+        "source": {
+          "type": "string",
+          "enum": ["bio_hub", "owner"]
+        },
+        "subscribedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "email", "source", "subscribedAt"]
+    },
+    "CollabInquiry": {
+      "title": "CollabInquiry",
+      "description": "PII-isolated brand sponsor inquiry submission.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "brandName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "contactEmail": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 254,
+          "pattern": "^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$"
+        },
+        "collabType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "budgetRange": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "status": {
+          "type": "string",
+          "enum": ["new", "reviewed"]
+        },
+        "submittedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "brandName",
+        "contactEmail",
+        "collabType",
+        "budgetRange",
+        "message",
+        "status",
+        "submittedAt",
+        "updatedAt"
+      ]
+    },
+    "OwnerPrivateAnalytics": {
+      "title": "OwnerPrivateAnalytics",
+      "description": "Owner-only analytics totals, link click counters, and insights checklist state.",
+      "type": "object",
+      "properties": {
+        "totalViews": { "type": "number" },
+        "qrScans": { "type": "number" },
+        "deviceBreakdown": {
+          "type": "object",
+          "properties": {}
+        },
+        "linkClicks": {
+          "type": "object",
+          "properties": {}
+        },
+        "socialClicks": {
+          "type": "object",
+          "properties": {}
+        },
+        "dailyHistory": { "type": "array" },
+        "connectedSocialIds": { "type": "array" },
+        "completedChecklistIds": { "type": "array" },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "totalViews",
+        "qrScans",
+        "deviceBreakdown",
+        "linkClicks",
+        "socialClicks",
+        "ownerUid",
+        "updatedAt"
+      ]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized owner admin accounts permitted to modify hub content and view PII collections.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 254,
+          "pattern": "^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["owner", "admin"]
+        },
+        "grantedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "role", "grantedAt"]
+    }
+  },
+  "firestore": {
+    "/public_hub/{hubId}": {
+      "schema": { "$ref": "#/entities/PublicHub" },
+      "description": "Public Bio Hub theme, profile, links, Shorts, and social links."
+    },
+    "/gallery_photos/{photoId}": {
+      "schema": { "$ref": "#/entities/GalleryPhoto" },
+      "description": "Coco and Mico photo gallery cards and like counters."
+    },
+    "/subscribers/{subscriberId}": {
+      "schema": { "$ref": "#/entities/Subscriber" },
+      "description": "Flock email subscription records (PII restricted to owner)."
+    },
+    "/collab_inquiries/{inquiryId}": {
+      "schema": { "$ref": "#/entities/CollabInquiry" },
+      "description": "Sponsor collaboration inquiry submissions (PII restricted to owner)."
+    },
+    "/owner_private/{docId}": {
+      "schema": { "$ref": "#/entities/OwnerPrivateAnalytics" },
+      "description": "Private analytics and owner insights configuration."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Admin role lookup documents."
+    }
+  }
+}

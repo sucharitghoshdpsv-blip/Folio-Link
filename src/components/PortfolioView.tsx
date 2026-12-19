@@ -16,9 +16,14 @@ import {
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import QRCode from 'qrcode';
 import { ProfileCard } from '@/components/ui/profile-card';
+import { NewsletterBanner } from '@/components/ui/newsletter-banner';
 import { CocoScrollHero } from './CocoScrollHero';
 import { CocoMicoGallery } from './CocoMicoGallery';
 import { ThemeTokens } from '../data/themes';
+import {
+  resolveFlockBannerConfig,
+  subscribeWithStatusAdapter,
+} from '../utils/flockBanner';
 import {
   DeviceViewport,
   LinkCategory,
@@ -90,11 +95,6 @@ export function PortfolioView({
 }: PortfolioViewProps) {
   const [filter, setFilter] = useState<'all' | 'video' | 'social' | 'other'>('all');
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
-  const [subscriberEmail, setSubscriberEmail] = useState('');
-  const [subState, setSubState] = useState<{
-    status: 'idle' | 'submitting' | 'done' | 'error';
-    message: string;
-  }>({ status: 'idle', message: '' });
   const [copiedEmail, setCopiedEmail] = useState(false);
   const [copiedWebsiteLink, setCopiedWebsiteLink] = useState(false);
   const [qrPngUrl, setQrPngUrl] = useState('');
@@ -166,7 +166,6 @@ export function PortfolioView({
 
   const isForcedMobile = forcedViewport === DeviceViewport.Mobile;
 
-  const mainGridClass = 'grid grid-cols-1 gap-8';
   const leftColClass = 'col-span-1 w-full';
   const rightColClass = 'col-span-1 w-full';
 
@@ -174,18 +173,11 @@ export function PortfolioView({
     ? 'grid grid-cols-1 gap-4'
     : 'grid grid-cols-1 sm:grid-cols-2 gap-4';
 
-  async function handleSubscribeSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    if (!subscriberEmail.trim() || !onSubscribeEmail) return;
-    setSubState({ status: 'submitting', message: '' });
-    const res = await onSubscribeEmail(subscriberEmail.trim());
-    if (res.ok) {
-      setSubscriberEmail('');
-      setSubState({ status: 'done', message: res.message });
-    } else {
-      setSubState({ status: 'error', message: res.message });
-    }
-  }
+  const flockBannerConfig = resolveFlockBannerConfig(
+    theme.id,
+    theme.radiusClass,
+    state.darkMode,
+  );
 
   function handleCopyEmail() {
     if (!state.profile.contactEmail) return;
@@ -348,10 +340,8 @@ export function PortfolioView({
         whileInView={{ opacity: 1, y: 0 }}
         viewport={{ once: true, amount: 0.06 }}
         transition={{ duration: 0.6, ease: [0.22, 1, 0.36, 1] }}
-        className={`mx-auto w-full max-w-[1160px] px-4 py-6 sm:px-6 sm:py-10 ${theme.bodyFontClass}`}
+        className={`w-full space-y-8 px-5 py-6 sm:px-6 sm:py-10 ${theme.bodyFontClass}`}
       >
-        {/* Main Responsive Grid: Mobile, Foldable dual-pane, Tablet, and Laptop */}
-        <div className={mainGridClass}>
         {/* Top Hero Card: Coco Identity, Handle, Bio, CTA, Verified Socials, Subscribe & Contact */}
         <aside className={leftColClass}>
           <div
@@ -623,103 +613,56 @@ export function PortfolioView({
               </div>
             )}
 
-            {/* Newsletter Subscribe + Direct Contact */}
-            {(onSubscribeEmail || state.profile.contactEmail) && (
-              <div
-                className={`mt-6 border-t pt-5 ${palette.border} ${
-                  !isForcedMobile && onSubscribeEmail && state.profile.contactEmail
-                    ? 'grid grid-cols-1 gap-5 md:grid-cols-2 md:items-start'
-                    : 'space-y-5'
-                }`}
-              >
-                {onSubscribeEmail && (
-                  <form onSubmit={handleSubscribeSubmit}>
-                    <label
-                      htmlFor="flock-subscribe-email"
-                      className={`mb-2 block text-xs font-medium ${palette.textSecondary}`}
+            {/* Direct Contact */}
+            {state.profile.contactEmail && (
+              <div className={`mt-6 border-t pt-5 ${palette.border}`}>
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <p className={`text-xs font-medium ${palette.textSecondary}`}>
+                    Direct Contact
+                  </p>
+                  {onOpenCollabKit && (
+                    <button
+                      type="button"
+                      onClick={onOpenCollabKit}
+                      className={`text-xs font-medium hover:underline ${palette.accentText}`}
                     >
-                      Flock Updates
-                    </label>
-                    <div className="flex items-center gap-2">
-                      <input
-                        id="flock-subscribe-email"
-                        type="email"
-                        value={subscriberEmail}
-                        onChange={(e) => setSubscriberEmail(e.target.value)}
-                        placeholder="Your@email.com"
-                        className={`min-w-0 flex-1 border px-3 py-2 text-xs focus:outline-none focus:ring-2 ${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
-                      />
-                      <button
-                        type="submit"
-                        disabled={subState.status === 'submitting' || !subscriberEmail.trim()}
-                        className={`px-3.5 py-2 text-xs font-medium whitespace-nowrap shrink-0 disabled:opacity-50 ${theme.radiusClass} ${palette.accentBg} ${palette.accentSolidText}`}
-                      >
-                        {subState.status === 'submitting' ? 'Saving...' : 'Subscribe'}
-                      </button>
-                    </div>
-                    {subState.message && (
-                      <p
-                        role="status"
-                        className={`mt-2 text-xs ${
-                          subState.status === 'error'
-                            ? 'text-rose-600 dark:text-rose-400'
-                            : palette.accentText
-                        }`}
-                      >
-                        {subState.message}
-                      </p>
+                      Collab Kit
+                    </button>
+                  )}
+                </div>
+                <div
+                  className={`flex items-center justify-between gap-2 border px-3 py-2 text-xs ${palette.surfaceSubtle} ${palette.border} ${theme.radiusClass}`}
+                >
+                  <a
+                    href={`mailto:${state.profile.contactEmail}`}
+                    className={`flex min-w-0 items-center gap-2 hover:underline ${palette.textPrimary}`}
+                  >
+                    <Mail className={`h-3.5 w-3.5 shrink-0 ${palette.accentText}`} aria-hidden="true" />
+                    <span className="truncate font-mono">{state.profile.contactEmail}</span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={handleCopyEmail}
+                    aria-label="Copy contact email"
+                    className={`flex h-9 w-9 sm:h-7 sm:w-7 shrink-0 items-center justify-center border ${palette.surface} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
+                  >
+                    {copiedEmail ? (
+                      <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
                     )}
-                  </form>
-                )}
-
-                {state.profile.contactEmail && (
-                  <div>
-                    <div className="mb-2 flex items-center justify-between gap-2">
-                      <p className={`text-xs font-medium ${palette.textSecondary}`}>
-                        Direct Contact
-                      </p>
-                      {onOpenCollabKit && (
-                        <button
-                          type="button"
-                          onClick={onOpenCollabKit}
-                          className={`text-xs font-medium hover:underline ${palette.accentText}`}
-                        >
-                          Collab Kit
-                        </button>
-                      )}
-                    </div>
-                    <div
-                      className={`flex items-center justify-between gap-2 border px-3 py-2 text-xs ${palette.surfaceSubtle} ${palette.border} ${theme.radiusClass}`}
-                    >
-                      <a
-                        href={`mailto:${state.profile.contactEmail}`}
-                        className={`flex min-w-0 items-center gap-2 hover:underline ${palette.textPrimary}`}
-                      >
-                        <Mail className={`h-3.5 w-3.5 shrink-0 ${palette.accentText}`} aria-hidden="true" />
-                        <span className="truncate font-mono">{state.profile.contactEmail}</span>
-                      </a>
-                      <button
-                        type="button"
-                        onClick={handleCopyEmail}
-                        aria-label="Copy contact email"
-                        className={`flex h-9 w-9 sm:h-7 sm:w-7 shrink-0 items-center justify-center border ${palette.surface} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
-                      >
-                        {copiedEmail ? (
-                          <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                        ) : (
-                          <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                        )}
-                      </button>
-                    </div>
-                  </div>
-                )}
+                  </button>
+                </div>
               </div>
             )}
           </div>
         </aside>
 
-        {/* Right Column: Category Filters, Featured Videos, Curated Links */}
-        <section className={`${rightColClass} space-y-6`} aria-label="Creator links">
+        {/* Creator Links, Featured Videos & Shorts */}
+        <section
+          className={`${rightColClass} space-y-6`}
+          aria-label="Creator links"
+        >
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div
               role="tablist"
@@ -1062,6 +1005,23 @@ export function PortfolioView({
           )}
         </section>
 
+        {/* Flock Updates Interactive Newsletter Banner */}
+        {onSubscribeEmail && (
+          <div className="col-span-1 w-full py-1">
+            <NewsletterBanner
+              {...flockBannerConfig}
+              interactiveForm
+              allowReset
+              className={
+                isForcedMobile
+                  ? '!min-h-[388px] !max-w-none !px-5 !pt-11 !pb-16'
+                  : '!max-w-none'
+              }
+              onSubscribe={(email) => subscribeWithStatusAdapter(onSubscribeEmail, email)}
+            />
+          </div>
+        )}
+
         {/* Interactive Coco & Mico Photo Gallery */}
         {onReactGalleryPhoto && (
           <CocoMicoGallery
@@ -1267,7 +1227,6 @@ export function PortfolioView({
             </button>
           </div>
         </section>
-      </div>
       </motion.div>
     </>
   );

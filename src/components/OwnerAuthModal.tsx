@@ -1,13 +1,19 @@
 import React, { useEffect, useState } from 'react';
-import { KeyRound, Lock, ShieldCheck, X } from 'lucide-react';
+import { signInWithPopup, signOut, type User } from 'firebase/auth';
+import { Cloud, KeyRound, Lock, LogOut, ShieldCheck, X } from 'lucide-react';
 import { ThemeTokens } from '../data/themes';
+import { auth, googleProvider, OWNER_ADMIN_EMAIL } from '../lib/firebase';
 import { OwnerSessionStatus } from '../types/portfolio';
+import { isVerifiedOwnerGoogleUser } from '../utils/cloudSync';
 
 interface OwnerAuthModalProps {
   open: boolean;
   sessionStatus: OwnerSessionStatus;
+  cloudUser: User | null;
   onClose: () => void;
   onAuthenticated: (token: string) => void;
+  onGoogleAuthenticated?: (user: User) => void;
+  onGoogleSignedOut?: () => void;
   theme: ThemeTokens;
   darkMode: boolean;
 }
@@ -15,21 +21,27 @@ interface OwnerAuthModalProps {
 export function OwnerAuthModal({
   open,
   sessionStatus,
+  cloudUser,
   onClose,
   onAuthenticated,
+  onGoogleAuthenticated,
+  onGoogleSignedOut,
   theme,
   darkMode,
 }: OwnerAuthModalProps) {
   const [passcode, setPasscode] = useState('');
   const [confirmPasscode, setConfirmPasscode] = useState('');
   const [error, setError] = useState('');
+  const [googleError, setGoogleError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [googleLoading, setGoogleLoading] = useState(false);
 
   useEffect(() => {
     if (!open) {
       setPasscode('');
       setConfirmPasscode('');
       setError('');
+      setGoogleError('');
     }
   }, [open]);
 
@@ -46,6 +58,49 @@ export function OwnerAuthModal({
 
   const palette = darkMode ? theme.dark : theme.light;
   const isFirstRunClaim = !sessionStatus.claimed && !sessionStatus.envConfigured;
+  const isGoogleOwner = isVerifiedOwnerGoogleUser(cloudUser);
+
+  async function handleGoogleSignIn() {
+    if (googleLoading) return;
+    setGoogleLoading(true);
+    setGoogleError('');
+    try {
+      const result = await signInWithPopup(auth, googleProvider);
+      if (isVerifiedOwnerGoogleUser(result.user)) {
+        onGoogleAuthenticated?.(result.user);
+        onClose();
+      } else {
+        setGoogleError(
+          `Signed in as ${result.user.email || 'another account'}. Cloud editing requires ${OWNER_ADMIN_EMAIL}.`,
+        );
+      }
+    } catch (err) {
+      const code = (err as { code?: string })?.code ?? '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setGoogleError('Google sign-in popup was closed before completing.');
+      } else if (code === 'auth/popup-blocked') {
+        setGoogleError('Popup was blocked by the browser. Allow popups and try again.');
+      } else {
+        setGoogleError('Could not complete Google sign-in. Check Firebase Auth Google provider settings.');
+      }
+    } finally {
+      setGoogleLoading(false);
+    }
+  }
+
+  async function handleGoogleSignOut() {
+    if (googleLoading) return;
+    setGoogleLoading(true);
+    setGoogleError('');
+    try {
+      await signOut(auth);
+      onGoogleSignedOut?.();
+    } catch {
+      setGoogleError('Could not sign out of Google right now.');
+    } finally {
+      setGoogleLoading(false);
+    }
+  }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -121,13 +176,73 @@ export function OwnerAuthModal({
           </div>
         </div>
 
+        {/* Google Cloud Sync section */}
+        <div
+          className={`mt-4 border p-3.5 ${palette.surfaceSubtle} ${palette.border} ${theme.radiusClass}`}
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <Cloud className={`h-3.5 w-3.5 shrink-0 ${palette.accentText}`} aria-hidden="true" />
+                <p className={`text-xs font-semibold ${palette.textPrimary}`}>
+                  Cloud Database Sync
+                </p>
+              </div>
+              <p className={`mt-1 text-[11px] leading-relaxed ${palette.textSecondary}`}>
+                {isGoogleOwner
+                  ? `Connected as ${cloudUser?.email}. Links, gallery photos, themes, and subscribers save to Cloud Firestore.`
+                  : 'Sign in with Google to save links, photos, subscribers, and analytics across redeploys.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            {cloudUser ? (
+              <>
+                <span
+                  className={`truncate font-mono text-[11px] ${
+                    isGoogleOwner ? palette.accentText : palette.textSecondary
+                  }`}
+                >
+                  {cloudUser.email}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleGoogleSignOut}
+                  disabled={googleLoading}
+                  className={`ml-auto inline-flex items-center gap-1.5 border px-3 py-1.5 text-xs font-medium disabled:opacity-60 ${palette.surface} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
+                >
+                  <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{googleLoading ? 'Signing out...' : 'Sign out Google'}</span>
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={handleGoogleSignIn}
+                disabled={googleLoading}
+                className={`inline-flex w-full items-center justify-center gap-2 border px-3.5 py-2 text-xs font-medium disabled:opacity-60 ${palette.surface} ${palette.border} ${palette.textPrimary} hover:opacity-90 ${theme.radiusClass}`}
+              >
+                <Cloud className={`h-3.5 w-3.5 ${palette.accentText}`} aria-hidden="true" />
+                <span>{googleLoading ? 'Connecting Google...' : 'Sign in with Google'}</span>
+              </button>
+            )}
+          </div>
+
+          {googleError && (
+            <p role="alert" className="mt-2 text-[11px] font-medium text-rose-600 dark:text-rose-400">
+              {googleError}
+            </p>
+          )}
+        </div>
+
         <p className={`mt-4 text-xs leading-relaxed ${palette.textSecondary}`}>
           {isFirstRunClaim
-            ? 'Set your private owner password to lock Analytics, Insights, and the Link Dropper editor so only you can view or edit them.'
-            : 'Sign in with your owner password to unlock private insights, analytics, and the Link Dropper editor.'}
+            ? 'Or set your local studio password to unlock Analytics, Insights, and server tools.'
+            : 'Or enter your studio password to unlock local server tools and Insights.'}
         </p>
 
-        <form onSubmit={handleSubmit} className="mt-5 space-y-4">
+        <form onSubmit={handleSubmit} className="mt-3.5 space-y-4">
           <div>
             <label
               htmlFor="owner-auth-password"

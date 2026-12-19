@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
+import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import { AnimatePresence, motion } from 'motion/react';
 import Velaris from '@/components/ui/velaris';
+import { auth } from './lib/firebase';
 import { AnalyticsView } from './components/AnalyticsView';
 import { CollabKitModal } from './components/CollabKitModal';
 import { CustomizeView, type StudioSection } from './components/CustomizeView';
@@ -14,6 +16,7 @@ import { getVelarisPalette, PORTFOLIO_THEMES } from './data/themes';
 import {
   type CollabInquiryType,
   DeviceViewport,
+  type GalleryPhoto,
   OwnerSessionStatus,
   PortfolioLink,
   PortfolioState,
@@ -23,6 +26,21 @@ import {
   WorkspaceTab,
   type YoutubeSyncConfig,
 } from './types/portfolio';
+import {
+  mergeOwnerCloudIntoPortfolio,
+  mergePublicCloudIntoPortfolio,
+} from './utils/cloudMerge';
+import {
+  bootstrapCloudStoreIfNeeded,
+  fetchCloudPublicHub,
+  isVerifiedOwnerGoogleUser,
+  reactCloudGalleryPhoto,
+  submitCloudCollabInquiry,
+  submitCloudSubscriber,
+  syncGalleryPhotosDiffToCloud,
+  syncOwnerAnalyticsToCloud,
+  syncOwnerPublicHubToCloud,
+} from './utils/cloudSync';
 import { isCollabKitLink } from './utils/collabKit';
 import { SEED_GALLERY_PHOTOS } from './utils/galleryAndDigest';
 import {
@@ -78,6 +96,7 @@ export default function App() {
 
   // Owner session token lives strictly in React memory (never localStorage)
   const [ownerToken, setOwnerToken] = useState<string>('');
+  const [cloudUser, setCloudUser] = useState<User | null>(null);
   const [ownerSession, setOwnerSession] = useState<OwnerSessionStatus>({
     authenticated: false,
     claimed: false,
@@ -95,6 +114,11 @@ export default function App() {
   const [manualLockPreview, setManualLockPreview] = useState(false);
 
   const viewRecordedRef = useRef(false);
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const cloudSyncTimerRef = useRef<number | null>(null);
+  const lastSyncedPhotosRef = useRef<GalleryPhoto[]>(state.galleryPhotos ?? []);
+  const cloudBootstrappedUidRef = useRef<string | null>(null);
   const copyrightTapRef = useRef<{ count: number; lastAt: number }>({
     count: 0,
     lastAt: 0,
@@ -115,30 +139,99 @@ export default function App() {
     syncDocumentSeo(state);
   }, [state]);
 
-  // Load public portfolio & owner session status from backend
+  // Load public portfolio (Express + Cloud Firestore) & owner session status
   useEffect(() => {
     let active = true;
     async function bootstrap() {
-      try {
-        const [pubRes, sessRes] = await Promise.all([
-          fetch('/api/portfolio'),
-          fetch('/api/owner/session'),
-        ]);
-        if (pubRes.ok && active) {
-          const pubData = (await pubRes.json()) as PublicPortfolioPayload;
-          setState(hydratePublicState(pubData));
+      const [pubResult, sessResult, cloudResult] = await Promise.allSettled([
+        fetch('/api/portfolio'),
+        fetch('/api/owner/session'),
+        fetchCloudPublicHub(),
+      ]);
+
+      let nextState = stateRef.current;
+
+      if (pubResult.status === 'fulfilled' && pubResult.value.ok) {
+        try {
+          const pubData = (await pubResult.value.json()) as PublicPortfolioPayload;
+          nextState = hydratePublicState(pubData);
+        } catch {
+          // Keep initial hydrated state
         }
-        if (sessRes.ok && active) {
-          const sessData = (await sessRes.json()) as OwnerSessionStatus;
+      }
+
+      if (cloudResult.status === 'fulfilled') {
+        const cloudData = cloudResult.value;
+        if (cloudData.hub || cloudData.galleryPhotos?.length) {
+          nextState = mergePublicCloudIntoPortfolio(nextState, cloudData);
+        }
+      }
+
+      if (active) {
+        lastSyncedPhotosRef.current = nextState.galleryPhotos ?? [];
+        setState(nextState);
+      }
+
+      if (sessResult.status === 'fulfilled' && sessResult.value.ok && active) {
+        try {
+          const sessData = (await sessResult.value.json()) as OwnerSessionStatus;
           setOwnerSession(sessData);
+        } catch {
+          // Ignore malformed response
         }
-      } catch {
-        // Keep hydrated fallback if server briefly restarting
       }
     }
     void bootstrap();
     return () => {
       active = false;
+    };
+  }, []);
+
+  // Listen to Firebase Google Auth state and bootstrap owner Cloud Firestore sync
+  useEffect(() => {
+    let active = true;
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      if (!active) return;
+      setCloudUser(user);
+
+      if (!user) {
+        cloudBootstrappedUidRef.current = null;
+        return;
+      }
+
+      if (!isVerifiedOwnerGoogleUser(user)) {
+        return;
+      }
+
+      if (cloudBootstrappedUidRef.current === user.uid) {
+        return;
+      }
+      cloudBootstrappedUidRef.current = user.uid;
+
+      try {
+        const cloudRes = await bootstrapCloudStoreIfNeeded(stateRef.current);
+        if (!active) return;
+        if (cloudRes.seeded) {
+          lastSyncedPhotosRef.current = stateRef.current.galleryPhotos ?? [];
+          return;
+        }
+        setState((prev) => {
+          const merged = mergeOwnerCloudIntoPortfolio(prev, cloudRes);
+          lastSyncedPhotosRef.current = merged.galleryPhotos ?? [];
+          return merged;
+        });
+      } catch {
+        // Keep working with local state if cloud bootstrap transiently fails
+      }
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+      if (cloudSyncTimerRef.current !== null) {
+        window.clearTimeout(cloudSyncTimerRef.current);
+        cloudSyncTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -162,7 +255,8 @@ export default function App() {
     }).catch(() => {});
   }, []);
 
-  const isOwner = Boolean(ownerToken);
+  const isCloudOwner = isVerifiedOwnerGoogleUser(cloudUser);
+  const isOwner = Boolean(ownerToken) || isCloudOwner;
 
   // Discreet owner-only sign-in triggers: #owner / ?owner URL, Ctrl+Shift+O / Cmd+Shift+O
   useEffect(() => {
@@ -170,7 +264,7 @@ export default function App() {
       const url = new URL(window.location.href);
       const hasOwnerQuery = url.searchParams.has('owner');
       const hasOwnerHash = url.hash.toLowerCase() === '#owner';
-      if ((hasOwnerQuery || hasOwnerHash) && !ownerToken) {
+      if ((hasOwnerQuery || hasOwnerHash) && !isOwner) {
         setAuthModalOpen(true);
         if (hasOwnerQuery) url.searchParams.delete('owner');
         if (hasOwnerHash) url.hash = '';
@@ -184,7 +278,7 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'o') {
         e.preventDefault();
-        if (!ownerToken) {
+        if (!isOwner) {
           setAuthModalOpen(true);
         }
       }
@@ -195,7 +289,7 @@ export default function App() {
       window.removeEventListener('hashchange', checkUrlTrigger);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [ownerToken]);
+  }, [isOwner]);
 
   function handleCopyrightTrigger() {
     if (isOwner) return;
@@ -212,7 +306,29 @@ export default function App() {
     }
   }
 
-  // Fetch full private analytics + state when owner logs in
+  function scheduleCloudOwnerSync() {
+    if (!isVerifiedOwnerGoogleUser(auth.currentUser)) return;
+    if (cloudSyncTimerRef.current !== null) {
+      window.clearTimeout(cloudSyncTimerRef.current);
+    }
+    cloudSyncTimerRef.current = window.setTimeout(() => {
+      cloudSyncTimerRef.current = null;
+      const latest = stateRef.current;
+      const prevPhotos = lastSyncedPhotosRef.current;
+      const nextPhotos = latest.galleryPhotos ?? [];
+      void Promise.all([
+        syncOwnerPublicHubToCloud(latest),
+        syncOwnerAnalyticsToCloud(latest),
+        syncGalleryPhotosDiffToCloud(prevPhotos, nextPhotos),
+      ])
+        .then(() => {
+          lastSyncedPhotosRef.current = nextPhotos;
+        })
+        .catch(() => {});
+    }, 1200);
+  }
+
+  // Fetch full private analytics + state when owner logs in via studio password
   async function handleOwnerAuthenticated(token: string) {
     setOwnerToken(token);
     setOwnerSession((prev) => ({
@@ -227,7 +343,15 @@ export default function App() {
       });
       if (res.ok) {
         const fullState = (await res.json()) as PortfolioState;
-        setState(fullState);
+        setState((prev) =>
+          isVerifiedOwnerGoogleUser(auth.currentUser)
+            ? mergeOwnerCloudIntoPortfolio(fullState, {
+                cloudPhotos: prev.galleryPhotos,
+                cloudSubscribers: prev.analytics.subscribers,
+                cloudInquiries: prev.analytics.collabInquiries,
+              })
+            : fullState,
+        );
       }
     } catch {
       // Ignore transient network errors
@@ -235,8 +359,16 @@ export default function App() {
   }
 
   function handleLockOwner() {
+    if (cloudSyncTimerRef.current !== null) {
+      window.clearTimeout(cloudSyncTimerRef.current);
+      cloudSyncTimerRef.current = null;
+    }
     setOwnerToken('');
     setOwnerSession((prev) => ({ ...prev, authenticated: false }));
+    if (auth.currentUser) {
+      cloudBootstrappedUidRef.current = null;
+      void signOut(auth).catch(() => {});
+    }
     if (
       activeTab === WorkspaceTab.Analytics ||
       activeTab === WorkspaceTab.Customize
@@ -283,6 +415,7 @@ export default function App() {
       }
       return next;
     });
+    scheduleCloudOwnerSync();
   }
 
   const activeTheme =
@@ -366,26 +499,71 @@ export default function App() {
     email: string,
   ): Promise<{ ok: boolean; message: string }> {
     try {
-      const res = await fetch('/api/subscribe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email }),
-      });
-      const data = (await res.json()) as { ok?: boolean; message?: string; error?: string };
-      if (!res.ok) {
-        return { ok: false, message: data.error || 'Could not subscribe.' };
-      }
-      if (isOwner) {
-        const ownerRes = await fetch('/api/owner/portfolio', {
-          headers: { Authorization: `Bearer ${ownerToken}` },
-        });
-        if (ownerRes.ok) {
-          setState((await ownerRes.json()) as PortfolioState);
+      const [serverOutcome, cloudOutcome] = await Promise.allSettled([
+        fetch('/api/subscribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email }),
+        }),
+        submitCloudSubscriber(email),
+      ]);
+
+      let serverOk = false;
+      let serverMessage = '';
+      let serverError = '';
+
+      if (serverOutcome.status === 'fulfilled') {
+        const res = serverOutcome.value;
+        const data = (await res.json()) as { ok?: boolean; message?: string; error?: string };
+        if (res.ok) {
+          serverOk = true;
+          serverMessage = data.message || '';
+        } else {
+          serverError = data.error || 'Could not subscribe.';
         }
       }
+
+      const cloudOk =
+        cloudOutcome.status === 'fulfilled' && cloudOutcome.value === true;
+
+      if (!serverOk && !cloudOk) {
+        return { ok: false, message: serverError || 'Could not subscribe.' };
+      }
+
+      if (ownerToken) {
+        const ownerRes = await fetch('/api/owner/portfolio', {
+          headers: { Authorization: `Bearer ${ownerToken}` },
+        }).catch(() => null);
+        if (ownerRes?.ok) {
+          setState((await ownerRes.json()) as PortfolioState);
+        }
+      } else if (isCloudOwner) {
+        const normalized = email.trim().toLowerCase();
+        setState((prev) => {
+          const already = prev.analytics.subscribers.some(
+            (s) => s.email.toLowerCase() === normalized,
+          );
+          if (already) return prev;
+          return {
+            ...prev,
+            analytics: {
+              ...prev.analytics,
+              subscribers: [
+                {
+                  id: `sub_${Date.now()}`,
+                  email: normalized,
+                  subscribedAt: new Date().toISOString(),
+                },
+                ...prev.analytics.subscribers,
+              ],
+            },
+          };
+        });
+      }
+
       return {
         ok: true,
-        message: data.message || 'Added to the Coco the Birb flock list.',
+        message: serverMessage || 'Added to the Coco the Birb flock list.',
       };
     } catch {
       return { ok: false, message: 'Network error. Please try again.' };
@@ -400,26 +578,64 @@ export default function App() {
     message: string;
   }): Promise<{ ok: boolean; message: string }> {
     try {
-      const res = await fetch('/api/collab-inquiry', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const data = (await res.json()) as { ok?: boolean; message?: string; error?: string };
-      if (!res.ok) {
-        return { ok: false, message: data.error || 'Could not send inquiry.' };
-      }
-      if (isOwner) {
-        const ownerRes = await fetch('/api/owner/portfolio', {
-          headers: { Authorization: `Bearer ${ownerToken}` },
-        });
-        if (ownerRes.ok) {
-          setState((await ownerRes.json()) as PortfolioState);
+      const [serverOutcome, cloudOutcome] = await Promise.allSettled([
+        fetch('/api/collab-inquiry', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }),
+        submitCloudCollabInquiry(payload),
+      ]);
+
+      let serverOk = false;
+      let serverMessage = '';
+      let serverError = '';
+
+      if (serverOutcome.status === 'fulfilled') {
+        const res = serverOutcome.value;
+        const data = (await res.json()) as { ok?: boolean; message?: string; error?: string };
+        if (res.ok) {
+          serverOk = true;
+          serverMessage = data.message || '';
+        } else {
+          serverError = data.error || 'Could not send inquiry.';
         }
       }
+
+      const cloudOk = cloudOutcome.status === 'fulfilled' && Boolean(cloudOutcome.value);
+
+      if (!serverOk && !cloudOk) {
+        return { ok: false, message: serverError || 'Could not send inquiry.' };
+      }
+
+      if (ownerToken) {
+        const ownerRes = await fetch('/api/owner/portfolio', {
+          headers: { Authorization: `Bearer ${ownerToken}` },
+        }).catch(() => null);
+        if (ownerRes?.ok) {
+          setState((await ownerRes.json()) as PortfolioState);
+        }
+      } else if (isCloudOwner && cloudOutcome.status === 'fulfilled') {
+        setState((prev) => ({
+          ...prev,
+          analytics: {
+            ...prev.analytics,
+            collabInquiries: [
+              {
+                id: cloudOutcome.value,
+                ...payload,
+                submittedAt: new Date().toISOString(),
+                status: 'new',
+              },
+              ...(prev.analytics.collabInquiries ?? []),
+            ],
+          },
+        }));
+      }
+
       return {
         ok: true,
-        message: data.message || 'Your collab inquiry has been sent to Coco the Birb.',
+        message: serverMessage || 'Your collab inquiry has been sent to Coco the Birb.',
       };
     } catch {
       return { ok: false, message: 'Network error. Please try again.' };
@@ -451,6 +667,7 @@ export default function App() {
         links: data.links.map((l) => ({ ...l, clicks: l.clicks ?? 0 })),
         youtubeSync: data.youtubeSync ?? prev.youtubeSync,
       }));
+      scheduleCloudOwnerSync();
 
       const shortsNum = data.shortsCount ?? 4;
       const vidPart = data.hasVideo ? ' & 1 weekly video' : '';
@@ -479,21 +696,32 @@ export default function App() {
       ),
     }));
     try {
-      const res = await fetch(`/api/gallery/${encodeURIComponent(photoId)}/like`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action }),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as { id?: string; likes?: number };
+      const [serverRes, cloudRes] = await Promise.allSettled([
+        fetch(`/api/gallery/${encodeURIComponent(photoId)}/like`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action }),
+        }),
+        reactCloudGalleryPhoto(photoId, action),
+      ]);
+
+      let nextLikes: number | null = null;
+      if (cloudRes.status === 'fulfilled' && typeof cloudRes.value === 'number') {
+        nextLikes = cloudRes.value;
+      } else if (serverRes.status === 'fulfilled' && serverRes.value.ok) {
+        const data = (await serverRes.value.json()) as { id?: string; likes?: number };
         if (typeof data.likes === 'number') {
-          setState((prev) => ({
-            ...prev,
-            galleryPhotos: (prev.galleryPhotos ?? []).map((p) =>
-              p.id === photoId ? { ...p, likes: data.likes! } : p,
-            ),
-          }));
+          nextLikes = data.likes;
         }
+      }
+
+      if (typeof nextLikes === 'number') {
+        setState((prev) => ({
+          ...prev,
+          galleryPhotos: (prev.galleryPhotos ?? []).map((p) =>
+            p.id === photoId ? { ...p, likes: nextLikes! } : p,
+          ),
+        }));
       }
     } catch {
       // Keep optimistic update on transient network error
@@ -621,7 +849,9 @@ export default function App() {
         <TopBar
           activeTab={activeTab}
           isOwner={isOwner}
+          isCloudSynced={isCloudOwner}
           onSelectTab={handleSelectTab}
+          onOpenAuthModal={() => setAuthModalOpen(true)}
           onLockOwner={handleLockOwner}
           theme={activeTheme}
           darkMode={state.darkMode}
@@ -629,7 +859,7 @@ export default function App() {
       )}
 
       <footer className={`border-t py-6 ${palette.border}`}>
-        <div className="mx-auto flex max-w-[1160px] flex-col gap-3 px-4 text-xs sm:px-6">
+        <div className="flex w-full flex-col gap-3 px-5 text-xs sm:px-6">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <p
               onClick={handleCopyrightTrigger}
@@ -705,8 +935,14 @@ export default function App() {
       <OwnerAuthModal
         open={authModalOpen}
         sessionStatus={ownerSession}
+        cloudUser={cloudUser}
         onClose={() => setAuthModalOpen(false)}
         onAuthenticated={handleOwnerAuthenticated}
+        onGoogleAuthenticated={(user) => setCloudUser(user)}
+        onGoogleSignedOut={() => {
+          cloudBootstrappedUidRef.current = null;
+          setCloudUser(null);
+        }}
         theme={activeTheme}
         darkMode={state.darkMode}
       />

@@ -542,7 +542,7 @@ export function CustomizeView({
   }
 
   return (
-    <div className={`mx-auto w-full max-w-[1160px] px-4 py-6 sm:px-6 sm:py-10 ${theme.bodyFontClass}`}>
+    <div className={`w-full px-5 py-6 sm:px-6 sm:py-10 ${theme.bodyFontClass}`}>
       <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
         <div>
           <p className={`text-xs font-medium ${palette.accentText}`}>

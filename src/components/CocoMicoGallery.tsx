@@ -176,135 +176,127 @@ export function CocoMicoGallery({
     <section
       id="coco-mico-gallery"
       aria-label="Coco and Mico Photo Gallery"
-      className="col-span-1 w-full pt-2"
+      className="col-span-1 w-full space-y-6 pt-2"
     >
-      <div
-        className={`${theme.cardBorderWidthClass} overflow-hidden transition-colors duration-200 ${palette.surface} ${palette.border} ${theme.radiusClass} ${theme.cardShadowClass}`}
-      >
-        <div
-          className={`flex flex-wrap items-end justify-between gap-4 border-b p-5 ${
-            forcedMobile ? '' : 'sm:px-7 sm:py-5'
-          } ${palette.border}`}
-        >
-          <div>
-            <p
-              className={`inline-flex items-center gap-1.5 text-xs font-medium ${palette.accentText}`}
-            >
-              <Camera className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Community Scrapbook</span>
-            </p>
-            <h2
-              className={`mt-1 text-xl sm:text-2xl font-semibold tracking-tight ${theme.displayFontClass} ${palette.textPrimary}`}
-            >
-              Coco &amp; Mico Photo Gallery
-            </h2>
-            <p className={`mt-1 text-xs ${palette.textSecondary}`}>
-              Drag the clothesline or use arrows to swing through snapshots — click the center print to view full-size.
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <div
-              role="tablist"
-              aria-label="Filter gallery photos"
-              className={`inline-flex flex-wrap items-center gap-1 border p-1 ${palette.surfaceSubtle} ${palette.border} ${theme.radiusClass}`}
-            >
-              {availableTabs.map((tab) => {
-                const selected = activeFilter === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={selected}
-                    onClick={() => {
-                      setFilter(tab.id);
-                      setCarouselIndex(0);
-                    }}
-                    className={`min-h-[34px] px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors ${theme.radiusClass} ${
-                      selected
-                        ? `${palette.surface} ${palette.textPrimary}`
-                        : `${palette.textSecondary} hover:opacity-85`
-                    }`}
-                  >
-                    {tab.label}
-                  </button>
-                );
-              })}
-            </div>
-
-            {isOwner && onOpenManageGallery && (
-              <button
-                type="button"
-                onClick={onOpenManageGallery}
-                className={`inline-flex min-h-[36px] items-center gap-1.5 border px-3 py-1.5 text-xs font-medium whitespace-nowrap ${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
-              >
-                <Settings2 className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Manage</span>
-              </button>
-            )}
-          </div>
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <p
+            className={`inline-flex items-center gap-1.5 text-xs font-medium ${palette.accentText}`}
+          >
+            <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Community Scrapbook</span>
+          </p>
+          <h2
+            className={`mt-1 text-xl sm:text-2xl font-semibold tracking-tight ${theme.displayFontClass} ${palette.textPrimary}`}
+          >
+            Coco &amp; Mico Photo Gallery
+          </h2>
+          <p className={`mt-1 text-xs ${palette.textSecondary}`}>
+            Drag the clothesline or use arrows to swing through snapshots — click the center print to view full-size.
+          </p>
         </div>
 
-        {filteredPhotos.length === 0 ? (
+        <div className="flex flex-wrap items-center gap-2">
           <div
-            className={`m-5 border border-dashed p-8 text-center text-xs ${palette.surfaceSubtle} ${palette.border} ${palette.textSecondary} ${theme.radiusClass}`}
+            role="tablist"
+            aria-label="Filter gallery photos"
+            className={`inline-flex flex-wrap items-center gap-1 border p-1 ${palette.surfaceSubtle} ${palette.border} ${theme.radiusClass}`}
           >
-            No photos in this filter yet.
+            {availableTabs.map((tab) => {
+              const selected = activeFilter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  onClick={() => {
+                    setFilter(tab.id);
+                    setCarouselIndex(0);
+                  }}
+                  className={`min-h-[34px] px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors ${theme.radiusClass} ${
+                    selected
+                      ? `${palette.surface} ${palette.textPrimary}`
+                      : `${palette.textSecondary} hover:opacity-85`
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
           </div>
-        ) : (
-          <div className="relative w-full">
-            <PolaroidLineCarousel
-              slides={slides}
-              height={forcedMobile ? 460 : 530}
-              cardWidth={forcedMobile ? 220 : 275}
-              sag={forcedMobile ? 30 : 42}
-              swing={shouldReduceMotion ? 0 : 1}
-              autoplay={shouldReduceMotion ? 0 : 4800}
-              loop
-              string={darkMode ? '#b9a88e' : '#8a7f72'}
-              background={palette.qrBackground}
-              ink={palette.qrForeground}
-              ariaLabel="Coco and Mico polaroid clothesline carousel"
-              onChange={setCarouselIndex}
-              onActiveSlideClick={handleSlideClick}
-              barExtra={
-                currentCarouselPhoto ? (
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => toggleLike(currentCarouselPhoto)}
-                      aria-label={`${isCurrentLiked ? 'Unlike' : 'Like'} ${currentCarouselPhoto.title}`}
-                      aria-pressed={isCurrentLiked}
-                      className={`inline-flex h-9 items-center gap-1.5 rounded-full border px-3 text-xs font-medium tabular-nums transition-transform duration-150 active:scale-95 ${
-                        isCurrentLiked
-                          ? 'border-rose-500/70 bg-rose-500 text-white'
-                          : `${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary}`
-                      }`}
-                    >
-                      <Heart
-                        className={`h-3.5 w-3.5 ${isCurrentLiked ? 'fill-current' : ''}`}
-                        aria-hidden="true"
-                      />
-                      <span>{currentCarouselPhoto.likes}</span>
-                    </button>
 
-                    <button
-                      type="button"
-                      onClick={() => setActivePhotoId(currentCarouselPhoto.id)}
-                      aria-label={`View full size: ${currentCarouselPhoto.title}`}
-                      title="View full size"
-                      className={`inline-flex h-9 w-9 items-center justify-center rounded-full border transition-colors ${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary}`}
-                    >
-                      <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
-                  </div>
-                ) : null
-              }
-            />
-          </div>
-        )}
+          {isOwner && onOpenManageGallery && (
+            <button
+              type="button"
+              onClick={onOpenManageGallery}
+              className={`inline-flex min-h-[36px] items-center gap-1.5 border px-3 py-1.5 text-xs font-medium whitespace-nowrap ${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
+            >
+              <Settings2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Manage</span>
+            </button>
+          )}
+        </div>
       </div>
+
+      {filteredPhotos.length === 0 ? (
+        <div
+          className={`border border-dashed p-8 text-center text-xs ${palette.surfaceSubtle} ${palette.border} ${palette.textSecondary} ${theme.radiusClass}`}
+        >
+          No photos in this filter yet.
+        </div>
+      ) : (
+        <div className="relative -mx-5 sm:-mx-6 w-auto overflow-hidden">
+          <PolaroidLineCarousel
+            slides={slides}
+            height={forcedMobile ? 460 : 530}
+            cardWidth={forcedMobile ? 220 : 275}
+            sag={forcedMobile ? 30 : 42}
+            swing={shouldReduceMotion ? 0 : 1}
+            autoplay={shouldReduceMotion ? 0 : 4800}
+            loop
+            string={darkMode ? '#b9a88e' : '#8a7f72'}
+            background="transparent"
+            ink={palette.qrForeground}
+            ariaLabel="Coco and Mico polaroid clothesline carousel"
+            onChange={setCarouselIndex}
+            onActiveSlideClick={handleSlideClick}
+            barExtra={
+              currentCarouselPhoto ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => toggleLike(currentCarouselPhoto)}
+                    aria-label={`${isCurrentLiked ? 'Unlike' : 'Like'} ${currentCarouselPhoto.title}`}
+                    aria-pressed={isCurrentLiked}
+                    className={`inline-flex h-9 items-center gap-1.5 rounded-full border px-3 text-xs font-medium tabular-nums transition-transform duration-150 active:scale-95 ${
+                      isCurrentLiked
+                        ? 'border-rose-500/70 bg-rose-500 text-white'
+                        : `${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary}`
+                    }`}
+                  >
+                    <Heart
+                      className={`h-3.5 w-3.5 ${isCurrentLiked ? 'fill-current' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>{currentCarouselPhoto.likes}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setActivePhotoId(currentCarouselPhoto.id)}
+                    aria-label={`View full size: ${currentCarouselPhoto.title}`}
+                    title="View full size"
+                    className={`inline-flex h-9 w-9 items-center justify-center rounded-full border transition-colors ${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary}`}
+                  >
+                    <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              ) : null
+            }
+          />
+        </div>
+      )}
 
       {/* Lightbox Modal */}
       <AnimatePresence>

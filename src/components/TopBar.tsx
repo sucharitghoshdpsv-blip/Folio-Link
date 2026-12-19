@@ -1,11 +1,13 @@
-import { ShieldCheck } from 'lucide-react';
+import { Cloud, ShieldCheck } from 'lucide-react';
 import { ThemeTokens } from '../data/themes';
 import { WorkspaceTab } from '../types/portfolio';
 
 interface TopBarProps {
   activeTab: WorkspaceTab;
   isOwner: boolean;
+  isCloudSynced?: boolean;
   onSelectTab: (tab: WorkspaceTab) => void;
+  onOpenAuthModal?: () => void;
   onLockOwner: () => void;
   theme: ThemeTokens;
   darkMode: boolean;
@@ -14,7 +16,9 @@ interface TopBarProps {
 export function TopBar({
   activeTab,
   isOwner,
+  isCloudSynced = false,
   onSelectTab,
+  onOpenAuthModal,
   onLockOwner,
   theme,
   darkMode,
@@ -69,9 +73,20 @@ export function TopBar({
           })}
         </nav>
 
-        {/* Zone 3: Lock Studio CTA (visible only when signed in as owner) */}
+        {/* Zone 3: Cloud Sync button (if not yet connected) + Lock Studio CTA */}
         {isOwner && (
-          <div className="flex items-center shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            {!isCloudSynced && onOpenAuthModal && (
+              <button
+                type="button"
+                onClick={onOpenAuthModal}
+                className={`inline-flex items-center gap-1.5 border px-3 py-2 text-xs font-medium whitespace-nowrap shrink-0 transition-opacity hover:opacity-90 ${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
+              >
+                <Cloud className={`h-3.5 w-3.5 ${palette.accentText}`} aria-hidden="true" />
+                <span className="hidden sm:inline">Connect Cloud Sync</span>
+                <span className="sm:hidden">Sync</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onLockOwner}

@@ -1,0 +1,347 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net — deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ------------------------------------------------------------------
+    // Reusable Hardened Primitives
+    // ------------------------------------------------------------------
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function isOwnerAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'sucharitghoshdpsv@gmail.com' ||
+        isAdmin()
+      );
+    }
+
+    // ------------------------------------------------------------------
+    // Validation Blueprints
+    // ------------------------------------------------------------------
+
+    function isValidPublicHub(data) {
+      return data.keys().hasAll([
+          'version', 'theme', 'darkMode', 'qrColorStyle',
+          'profile', 'links', 'socials', 'ownerUid', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'version', 'theme', 'darkMode', 'qrColorStyle',
+          'profile', 'customDomain', 'seo', 'youtubeSync',
+          'links', 'socials', 'publicSocialStats', 'ownerUid', 'updatedAt'
+        ]) &&
+        data.version is number &&
+        data.version >= 1 &&
+        data.version <= 100 &&
+        data.theme is string &&
+        data.theme.size() >= 1 &&
+        data.theme.size() <= 40 &&
+        data.theme.matches('^[a-zA-Z0-9_-]+$') &&
+        data.darkMode is bool &&
+        data.qrColorStyle in ['theme', 'classic'] &&
+        data.profile is map &&
+        data.links is list &&
+        data.links.size() <= 80 &&
+        (data.links.size() == 0 || data.links[0] is map) &&
+        data.socials is list &&
+        data.socials.size() <= 20 &&
+        (data.socials.size() == 0 || data.socials[0] is map) &&
+        (!('customDomain' in data) || data.customDomain is map) &&
+        (!('seo' in data) || data.seo is map) &&
+        (!('youtubeSync' in data) || data.youtubeSync is map) &&
+        (!('publicSocialStats' in data) || (
+          data.publicSocialStats is list &&
+          data.publicSocialStats.size() <= 12 &&
+          (data.publicSocialStats.size() == 0 || data.publicSocialStats[0] is map)
+        )) &&
+        data.ownerUid is string &&
+        data.ownerUid == request.auth.uid &&
+        data.ownerUid.size() <= 128 &&
+        data.ownerUid.matches('^[a-zA-Z0-9_-]+$') &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidGalleryPhoto(data, allowVisitorOwnerPreserve) {
+      return data.keys().hasAll([
+          'id', 'title', 'caption', 'imageUrl', 'birdTag',
+          'dateLabel', 'likes', 'visible', 'sortOrder',
+          'ownerUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'title', 'caption', 'imageUrl', 'birdTag',
+          'dateLabel', 'objectPosition', 'likes', 'visible',
+          'sortOrder', 'ownerUid', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.title is string &&
+        data.title.size() >= 1 &&
+        data.title.size() <= 80 &&
+        data.caption is string &&
+        data.caption.size() <= 260 &&
+        data.imageUrl is string &&
+        data.imageUrl.size() >= 1 &&
+        data.imageUrl.size() <= 1000 &&
+        data.birdTag in ['coco', 'mico', 'duo'] &&
+        data.dateLabel is string &&
+        data.dateLabel.size() <= 32 &&
+        (!('objectPosition' in data) || (data.objectPosition is string && data.objectPosition.size() <= 40)) &&
+        data.likes is number &&
+        data.likes >= 0 &&
+        data.likes <= 10000000 &&
+        data.visible is bool &&
+        data.sortOrder is number &&
+        data.sortOrder >= 0 &&
+        data.sortOrder <= 1000 &&
+        data.ownerUid is string &&
+        data.ownerUid.size() >= 1 &&
+        data.ownerUid.size() <= 128 &&
+        data.ownerUid.matches('^[a-zA-Z0-9_-]+$') &&
+        (allowVisitorOwnerPreserve || data.ownerUid == request.auth.uid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSubscriber(data) {
+      return data.keys().hasAll(['id', 'email', 'source', 'subscribedAt']) &&
+        data.keys().hasOnly(['id', 'email', 'source', 'subscribedAt']) &&
+        isValidId(data.id) &&
+        data.email is string &&
+        data.email.size() >= 5 &&
+        data.email.size() <= 254 &&
+        data.email.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$') &&
+        data.source in ['bio_hub', 'owner'] &&
+        data.subscribedAt is timestamp;
+    }
+
+    function isValidCollabInquiry(data) {
+      return data.keys().hasAll([
+          'id', 'brandName', 'contactEmail', 'collabType',
+          'budgetRange', 'message', 'status', 'submittedAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'brandName', 'contactEmail', 'collabType',
+          'budgetRange', 'message', 'status', 'submittedAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.brandName is string &&
+        data.brandName.size() >= 1 &&
+        data.brandName.size() <= 120 &&
+        data.contactEmail is string &&
+        data.contactEmail.size() >= 5 &&
+        data.contactEmail.size() <= 254 &&
+        data.contactEmail.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$') &&
+        data.collabType is string &&
+        data.collabType.size() >= 1 &&
+        data.collabType.size() <= 60 &&
+        data.budgetRange is string &&
+        data.budgetRange.size() >= 1 &&
+        data.budgetRange.size() <= 60 &&
+        data.message is string &&
+        data.message.size() >= 1 &&
+        data.message.size() <= 2000 &&
+        data.status in ['new', 'reviewed'] &&
+        data.submittedAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidOwnerPrivateAnalytics(data) {
+      return data.keys().hasAll([
+          'totalViews', 'qrScans', 'deviceBreakdown',
+          'linkClicks', 'socialClicks', 'ownerUid', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'totalViews', 'qrScans', 'deviceBreakdown',
+          'linkClicks', 'socialClicks', 'dailyHistory',
+          'connectedSocialIds', 'completedChecklistIds',
+          'ownerUid', 'updatedAt'
+        ]) &&
+        data.totalViews is number &&
+        data.totalViews >= 0 &&
+        data.qrScans is number &&
+        data.qrScans >= 0 &&
+        data.deviceBreakdown is map &&
+        data.linkClicks is map &&
+        data.socialClicks is map &&
+        (!('dailyHistory' in data) || (
+          data.dailyHistory is list &&
+          data.dailyHistory.size() <= 120 &&
+          (data.dailyHistory.size() == 0 || data.dailyHistory[0] is map)
+        )) &&
+        (!('connectedSocialIds' in data) || (
+          data.connectedSocialIds is list &&
+          data.connectedSocialIds.size() <= 20 &&
+          (data.connectedSocialIds.size() == 0 || data.connectedSocialIds[0] is string)
+        )) &&
+        (!('completedChecklistIds' in data) || (
+          data.completedChecklistIds is list &&
+          data.completedChecklistIds.size() <= 40 &&
+          (data.completedChecklistIds.size() == 0 || data.completedChecklistIds[0] is string)
+        )) &&
+        data.ownerUid is string &&
+        data.ownerUid == request.auth.uid &&
+        data.ownerUid.size() <= 128 &&
+        data.ownerUid.matches('^[a-zA-Z0-9_-]+$') &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAdminUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'grantedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'role', 'grantedAt']) &&
+        isValidId(data.uid) &&
+        data.email is string &&
+        data.email.size() >= 5 &&
+        data.email.size() <= 254 &&
+        data.email.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$') &&
+        data.role in ['owner', 'admin'] &&
+        data.grantedAt is timestamp;
+    }
+
+    // ------------------------------------------------------------------
+    // Collection Match Blocks
+    // ------------------------------------------------------------------
+
+    match /public_hub/{hubId} {
+      allow get: if isValidId(hubId);
+      allow list: if false;
+      allow create: if isValidId(hubId) &&
+        isOwnerAdmin() &&
+        isValidPublicHub(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(hubId) &&
+        isOwnerAdmin() &&
+        isValidPublicHub(incoming()) &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'version', 'theme', 'darkMode', 'qrColorStyle',
+          'profile', 'customDomain', 'seo', 'youtubeSync',
+          'links', 'socials', 'publicSocialStats', 'ownerUid', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /gallery_photos/{photoId} {
+      allow get: if isValidId(photoId) && (resource == null || existing().visible == true || isOwnerAdmin());
+      allow list: if existing().visible == true || isOwnerAdmin();
+      allow create: if isValidId(photoId) &&
+        isOwnerAdmin() &&
+        isValidGalleryPhoto(incoming(), false) &&
+        incoming().id == photoId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(photoId) && (
+        (
+          isOwnerAdmin() &&
+          isValidGalleryPhoto(incoming(), false) &&
+          incoming().id == existing().id &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'caption', 'imageUrl', 'birdTag',
+            'dateLabel', 'objectPosition', 'likes', 'visible',
+            'sortOrder', 'ownerUid', 'updatedAt'
+          ])
+        ) || (
+          existing().visible == true &&
+          isValidGalleryPhoto(incoming(), true) &&
+          incoming().id == existing().id &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['likes', 'updatedAt']) &&
+          (incoming().likes == existing().likes + 1 || incoming().likes == existing().likes - 1)
+        )
+      );
+      allow delete: if isValidId(photoId) && isOwnerAdmin();
+    }
+
+    match /subscribers/{subscriberId} {
+      allow get: if isValidId(subscriberId) && isOwnerAdmin();
+      allow list: if isOwnerAdmin();
+      allow create: if isValidId(subscriberId) &&
+        isValidSubscriber(incoming()) &&
+        incoming().id == subscriberId &&
+        incoming().source == 'bio_hub' &&
+        incoming().subscribedAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(subscriberId) && isOwnerAdmin();
+    }
+
+    match /collab_inquiries/{inquiryId} {
+      allow get: if isValidId(inquiryId) && isOwnerAdmin();
+      allow list: if isOwnerAdmin();
+      allow create: if isValidId(inquiryId) &&
+        isValidCollabInquiry(incoming()) &&
+        incoming().id == inquiryId &&
+        incoming().status == 'new' &&
+        incoming().submittedAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(inquiryId) &&
+        isOwnerAdmin() &&
+        isValidCollabInquiry(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().submittedAt == existing().submittedAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if isValidId(inquiryId) && isOwnerAdmin();
+    }
+
+    match /owner_private/{docId} {
+      allow get: if isValidId(docId) && isOwnerAdmin();
+      allow list: if false;
+      allow create: if isValidId(docId) &&
+        isOwnerAdmin() &&
+        isValidOwnerPrivateAnalytics(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(docId) &&
+        isOwnerAdmin() &&
+        isValidOwnerPrivateAnalytics(incoming()) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'totalViews', 'qrScans', 'deviceBreakdown',
+          'linkClicks', 'socialClicks', 'dailyHistory',
+          'connectedSocialIds', 'completedChecklistIds', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && isVerifiedUser() && (request.auth.uid == uid || isOwnerAdmin());
+      allow list: if isOwnerAdmin();
+      allow create, update: if isValidId(uid) &&
+        isVerifiedUser() &&
+        request.auth.token.email == 'sucharitghoshdpsv@gmail.com' &&
+        isValidAdminUser(incoming()) &&
+        incoming().uid == uid &&
+        incoming().grantedAt == request.time;
+      allow delete: if false;
+    }
+  }
+}
