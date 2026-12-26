@@ -2,8 +2,11 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import path from 'node:path';
 import express from 'express';
+import rateLimit from 'express-rate-limit';
 import { GoogleGenAI } from '@google/genai';
 import nodemailer from 'nodemailer';
 import { SEED_PORTFOLIO_STATE } from './src/data/seedPortfolio.ts';
@@ -488,12 +491,27 @@ function createSlidingRateLimiter(maxHits: number, windowMs: number) {
   };
 }
 
-async function assertSafeOutboundUrl(rawUrl: string): Promise<URL> {
+interface ValidatedOutboundTarget {
+  url: URL;
+  address: string;
+  family: 4 | 6;
+}
+
+async function assertSafeOutboundUrl(rawUrl: string): Promise<ValidatedOutboundTarget> {
   const urlCheck = validateExternalDropUrl(rawUrl);
   if (!urlCheck.valid) {
     throw new Error(urlCheck.error || 'Blocked invalid URL.');
   }
   const parsed = new URL(urlCheck.normalizedUrl);
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('Blocked unsupported URL protocol.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Blocked URL with embedded credentials.');
+  }
+  if (parsed.port && parsed.port !== '80' && parsed.port !== '443') {
+    throw new Error('Blocked non-standard outbound port.');
+  }
   const lookupResults = await dns.lookup(parsed.hostname, { all: true });
   if (!lookupResults.length) {
     throw new Error('Blocked unresolved hostname.');
@@ -503,7 +521,116 @@ async function assertSafeOutboundUrl(rawUrl: string): Promise<URL> {
       throw new Error('Blocked private or loopback address.');
     }
   }
-  return parsed;
+  const chosen = lookupResults[0];
+  return {
+    url: parsed,
+    address: chosen.address,
+    family: chosen.family === 6 ? 6 : 4,
+  };
+}
+
+function requestWithPinnedIp(
+  target: ValidatedOutboundTarget,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+  maxBytes: number,
+): Promise<{ ok: boolean; status: number; location: string | null; text: string }> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error('Request aborted.'));
+      return;
+    }
+
+    const isHttps = target.url.protocol === 'https:';
+    const transport = isHttps ? https : http;
+    const reqPath = `${target.url.pathname || '/'}${target.url.search || ''}`;
+    const port = target.url.port
+      ? Number(target.url.port)
+      : isHttps
+        ? 443
+        : 80;
+
+    let settled = false;
+    const finishError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      reject(err);
+    };
+
+    const req = transport.request(
+      {
+        hostname: target.address,
+        port,
+        path: reqPath,
+        method: 'GET',
+        headers: {
+          ...headers,
+          Host: target.url.host,
+          'Accept-Encoding': 'identity',
+        },
+        ...(isHttps
+          ? { servername: target.url.hostname, rejectUnauthorized: true }
+          : {}),
+        // Pin DNS resolution to the pre-validated IP to prevent DNS rebinding (TOCTOU)
+        lookup: (_hostname, _options, callback) => {
+          callback(null, target.address, target.family);
+        },
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        const rawLocation = res.headers.location;
+        const location = typeof rawLocation === 'string' ? rawLocation : null;
+        if (status >= 300 && status < 400) {
+          res.resume();
+          if (!settled) {
+            settled = true;
+            signal.removeEventListener('abort', onAbort);
+            resolve({ ok: false, status, location, text: '' });
+          }
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        res.on('data', (chunk: Buffer) => {
+          if (settled) return;
+          const remaining = maxBytes - totalBytes;
+          if (remaining <= 0) {
+            req.destroy();
+            return;
+          }
+          const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+          chunks.push(slice);
+          totalBytes += slice.length;
+          if (totalBytes >= maxBytes) {
+            res.destroy();
+          }
+        });
+        const complete = () => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          resolve({
+            ok: status >= 200 && status < 300,
+            status,
+            location,
+            text: Buffer.concat(chunks).toString('utf8'),
+          });
+        };
+        res.on('end', complete);
+        res.on('close', complete);
+        res.on('error', (err) => finishError(err));
+      },
+    );
+
+    const onAbort = () => {
+      req.destroy(new Error('Outbound request timed out or aborted.'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    req.on('error', (err) => finishError(err));
+    req.end();
+  });
 }
 
 async function safeFetchTextWithRedirects(
@@ -516,30 +643,31 @@ async function safeFetchTextWithRedirects(
   let currentUrl = initialUrl;
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
-    const validatedUrl = await assertSafeOutboundUrl(currentUrl);
-    const res = await fetch(validatedUrl.toString(), {
-      signal,
-      redirect: 'manual',
-      headers,
-    });
+    const validatedTarget = await assertSafeOutboundUrl(currentUrl);
+    const res = await requestWithPinnedIp(validatedTarget, headers, signal, maxBytes);
 
     if (res.status >= 300 && res.status < 400) {
-      const location = res.headers.get('location');
-      if (!location) {
+      if (!res.location) {
         throw new Error('Blocked redirect without Location header.');
       }
       if (hop === maxRedirects) {
         throw new Error('Blocked excessive redirects.');
       }
-      currentUrl = new URL(location, validatedUrl).toString();
+      const nextUrl = new URL(res.location, validatedTarget.url);
+      if (nextUrl.protocol !== 'https:' && nextUrl.protocol !== 'http:') {
+        throw new Error('Blocked redirect to unsupported protocol.');
+      }
+      if (validatedTarget.url.protocol === 'https:' && nextUrl.protocol === 'http:') {
+        throw new Error('Blocked insecure HTTPS to HTTP redirect.');
+      }
+      currentUrl = nextUrl.toString();
       continue;
     }
 
-    const rawText = await res.text();
     return {
       ok: res.ok,
       status: res.status,
-      text: rawText.slice(0, maxBytes),
+      text: res.text.slice(0, maxBytes),
     };
   }
 
@@ -557,7 +685,7 @@ async function fetchSafeExternalPage(urlStr: string): Promise<{
 
   try {
     let oembed: { title?: string; author_name?: string; thumbnail_url?: string } | null = null;
-    const host = validated.hostname.toLowerCase();
+    const host = validated.url.hostname.toLowerCase();
     if (
       host === 'youtube.com' ||
       host === 'www.youtube.com' ||
@@ -566,7 +694,7 @@ async function fetchSafeExternalPage(urlStr: string): Promise<{
     ) {
       try {
         const oembedRes = await safeFetchTextWithRedirects(
-          `https://www.youtube.com/oembed?url=${encodeURIComponent(validated.toString())}&format=json`,
+          `https://www.youtube.com/oembed?url=${encodeURIComponent(validated.url.toString())}&format=json`,
           { Accept: 'application/json' },
           controller.signal,
           65_536,
@@ -584,7 +712,7 @@ async function fetchSafeExternalPage(urlStr: string): Promise<{
     }
 
     const pageRes = await safeFetchTextWithRedirects(
-      validated.toString(),
+      validated.url.toString(),
       {
         'User-Agent':
           'Mozilla/5.0 (compatible; FolioLinkExtractor/1.0; +https://foliolink.app)',
@@ -1129,6 +1257,7 @@ async function startServer() {
 
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
   app.use(createCompressionMiddleware(1024));
   app.use((req, res, next) => {
     const startNs = process.hrtime.bigint();
@@ -1160,6 +1289,54 @@ async function startServer() {
     next();
   });
   app.use(express.json({ limit: '1mb' }));
+
+  // Standard Express rate limiters (CodeQL-recognized middleware on every route)
+  const makeLimiter = (windowMs: number, limit: number, error: string) =>
+    rateLimit({
+      windowMs,
+      limit,
+      standardHeaders: 'draft-7',
+      legacyHeaders: false,
+      message: { error },
+    });
+
+  const apiGlobalLimiter = makeLimiter(
+    60 * 1000,
+    180,
+    'Too many requests. Please slow down and try again shortly.',
+  );
+  const readLimiter = makeLimiter(
+    60 * 1000,
+    120,
+    'Too many read requests. Please wait a moment.',
+  );
+  const authLimiter = makeLimiter(
+    10 * 60 * 1000,
+    25,
+    'Too many authentication attempts. Please try again later.',
+  );
+  const writeLimiter = makeLimiter(
+    60 * 1000,
+    40,
+    'Too many write requests. Please slow down.',
+  );
+  const publicWriteLimiter = makeLimiter(
+    5 * 60 * 1000,
+    60,
+    'Too many submissions. Please wait a few minutes and try again.',
+  );
+  const externalSyncLimiter = makeLimiter(
+    60 * 1000,
+    20,
+    'Too many sync requests. Please wait a moment.',
+  );
+  const staticLimiter = makeLimiter(
+    60 * 1000,
+    240,
+    'Too many file requests. Please slow down.',
+  );
+
+  app.use('/api', apiGlobalLimiter);
 
   const checkAuthRateLimit = createSlidingRateLimiter(25, 10 * 60 * 1000);
   const checkSubscribeRateLimit = createSlidingRateLimiter(30, 10 * 60 * 1000);
@@ -1559,7 +1736,7 @@ async function startServer() {
   };
 
   // Load-balancer readiness & liveness probe (no sensitive internals)
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', readLimiter, (_req, res) => {
     res.json({
       status: 'ok',
       uptimeSeconds: Math.floor(process.uptime()),
@@ -1568,7 +1745,7 @@ async function startServer() {
   });
 
   // Owner-only operational telemetry (p95 latency, cache stats, circuit breakers, job queue, backups)
-  app.get('/api/owner/ops/status', requireOwner, (_req, res) => {
+  app.get('/api/owner/ops/status', readLimiter, requireOwner, (_req, res) => {
     const backupFiles = fs.existsSync(BACKUPS_DIR)
       ? fs
           .readdirSync(BACKUPS_DIR)
@@ -1595,7 +1772,7 @@ async function startServer() {
   });
 
   // Owner-only manual backup snapshot trigger
-  app.post('/api/owner/backup', requireOwner, (_req, res) => {
+  app.post('/api/owner/backup', writeLimiter, requireOwner, (_req, res) => {
     try {
       saveDatabase(db);
       const result = createRotatingBackup(STORE_PATH, BACKUPS_DIR, {
@@ -1616,13 +1793,13 @@ async function startServer() {
   });
 
   // Owner logout (clears secure HttpOnly cookie)
-  app.post('/api/owner/logout', (_req, res) => {
+  app.post('/api/owner/logout', authLimiter, (_req, res) => {
     clearOwnerSessionCookie(res);
     res.json({ ok: true });
   });
 
   // Owner session status (publicly safe booleans only)
-  app.get('/api/owner/session', (req, res) => {
+  app.get('/api/owner/session', authLimiter, (req, res) => {
     const { token } = resolveRequestOwnerToken(req);
     const envPasscode = (process.env.OWNER_PASSCODE || '').trim();
     res.json({
@@ -1633,7 +1810,7 @@ async function startServer() {
   });
 
   // First-run owner passcode claim (Argon2id hashed; only allowed when unset in env and not yet claimed)
-  app.post('/api/owner/claim', async (req, res) => {
+  app.post('/api/owner/claim', authLimiter, async (req, res) => {
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     if (!checkAuthRateLimit(clientIp)) {
       res.status(429).json({ error: 'Too many attempts. Please wait a few minutes and try again.' });
@@ -1661,7 +1838,7 @@ async function startServer() {
   });
 
   // Owner sign-in (Argon2id verification with transparent scrypt upgrade)
-  app.post('/api/owner/login', async (req, res) => {
+  app.post('/api/owner/login', authLimiter, async (req, res) => {
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     if (!checkAuthRateLimit(clientIp)) {
       res.status(429).json({ error: 'Too many sign-in attempts. Please wait a few minutes and try again.' });
@@ -1724,7 +1901,7 @@ async function startServer() {
   });
 
   // Exchange a verified Google Firebase ID token (sucharitghoshdpsv@gmail.com) for an owner server session token
-  app.post('/api/owner/google-session', async (req, res) => {
+  app.post('/api/owner/google-session', authLimiter, async (req, res) => {
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     if (!checkAuthRateLimit(clientIp)) {
       res.status(429).json({ error: 'Too many authentication attempts. Please wait a moment.' });
@@ -1798,7 +1975,7 @@ async function startServer() {
   });
 
   // Update owner password (Owner-only; Argon2id + scrypt legacy sync pair for cloud rules compatibility)
-  app.post('/api/owner/password', requireOwner, async (req, res) => {
+  app.post('/api/owner/password', authLimiter, requireOwner, async (req, res) => {
     const envPasscode = (process.env.OWNER_PASSCODE || '').trim();
     if (envPasscode) {
       res.status(400).json({ error: 'Owner password is managed via environment configuration.' });
@@ -1825,7 +2002,7 @@ async function startServer() {
   });
 
   // Public paginated links endpoint (with category & search query filtering)
-  app.get('/api/links', (req, res) => {
+  app.get('/api/links', readLimiter, (req, res) => {
     const category = typeof req.query.category === 'string' ? req.query.category.trim().toLowerCase() : 'all';
     const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase().slice(0, 120) : '';
     const filtered = db.portfolio.links
@@ -1850,7 +2027,7 @@ async function startServer() {
   });
 
   // Public paginated gallery photos endpoint
-  app.get('/api/gallery', (req, res) => {
+  app.get('/api/gallery', readLimiter, (req, res) => {
     const bird = typeof req.query.bird === 'string' ? req.query.bird.trim().toLowerCase() : 'all';
     const visiblePhotos = (db.portfolio.galleryPhotos ?? [])
       .filter((p) => p.visible)
@@ -1859,7 +2036,7 @@ async function startServer() {
   });
 
   // Public portfolio payload (cached + ZERO analytics, ZERO click counts, ZERO subscriber emails)
-  app.get('/api/portfolio', async (_req, res) => {
+  app.get('/api/portfolio', readLimiter, async (_req, res) => {
     if (
       db.portfolio.youtubeSync?.weeklyAutoSync &&
       isWeeklySyncDue(db.portfolio.youtubeSync?.lastSyncedAt)
@@ -1901,7 +2078,7 @@ async function startServer() {
   });
 
   // Live public social follower metrics endpoint for real-time Bio Hub refreshes
-  app.get('/api/social-stats/live', async (req, res) => {
+  app.get('/api/social-stats/live', externalSyncLimiter, async (req, res) => {
     const token = extractBearerToken(req);
     const isOwnerReq = verifyOwnerToken(token);
     const wantsForce = req.query.force === '1';
@@ -1946,7 +2123,7 @@ async function startServer() {
   });
 
   // Refresh recent Shorts + 1 latest weekly video from @Coco_the_birb YouTube channel (rate-limited)
-  app.post('/api/youtube/refresh', async (req, res) => {
+  app.post('/api/youtube/refresh', externalSyncLimiter, async (req, res) => {
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     const token = extractBearerToken(req);
     const isAuthenticatedOwner = verifyOwnerToken(token);
@@ -1986,7 +2163,7 @@ async function startServer() {
   });
 
   // Owner full portfolio + analytics payload (Owner-only)
-  app.get('/api/owner/portfolio', requireOwner, async (_req, res) => {
+  app.get('/api/owner/portfolio', readLimiter, requireOwner, async (_req, res) => {
     try {
       await syncLiveSocialMetrics(false);
     } catch {
@@ -1996,7 +2173,7 @@ async function startServer() {
   });
 
   // Live social media data sync (Owner-only)
-  app.post('/api/owner/social-sync', requireOwner, async (_req, res) => {
+  app.post('/api/owner/social-sync', externalSyncLimiter, requireOwner, async (_req, res) => {
     try {
       const liveSocialMetrics = await socialBreaker.execute(() =>
         syncLiveSocialMetrics(true),
@@ -2018,7 +2195,7 @@ async function startServer() {
   });
 
   // Construct Instagram OAuth authorization URL (Owner-only, signed single-use state)
-  app.get('/api/auth/instagram/url', requireOwner, (req, res) => {
+  app.get('/api/auth/instagram/url', authLimiter, requireOwner, (req, res) => {
     const cleanAppUrl = resolveHubBaseUrl(req);
     const redirectUri = `${cleanAppUrl}/auth/instagram/callback`;
     const appId = (
@@ -2182,12 +2359,13 @@ async function startServer() {
 
   app.get(
     ['/auth/instagram/callback', '/auth/instagram/callback/'],
+    authLimiter,
     instagramCallbackHandler,
   );
-  app.get(['/auth/callback', '/auth/callback/'], instagramCallbackHandler);
+  app.get(['/auth/callback', '/auth/callback/'], authLimiter, instagramCallbackHandler);
 
   // Direct Instagram Graph API Token entry (Owner-only)
-  app.post('/api/instagram/token', requireOwner, async (req, res) => {
+  app.post('/api/instagram/token', authLimiter, requireOwner, async (req, res) => {
     const rawToken =
       typeof req.body?.accessToken === 'string'
         ? req.body.accessToken.trim()
@@ -2230,7 +2408,7 @@ async function startServer() {
   });
 
   // Manual Instagram followers & posts editor (Owner-only)
-  app.post('/api/instagram/manual', requireOwner, async (req, res) => {
+  app.post('/api/instagram/manual', writeLimiter, requireOwner, async (req, res) => {
     if (req.body?.clear === true) {
       db = {
         ...db,
@@ -2308,7 +2486,7 @@ async function startServer() {
   });
 
   // Disconnect Instagram Graph API (Owner-only)
-  app.post('/api/instagram/disconnect', requireOwner, async (_req, res) => {
+  app.post('/api/instagram/disconnect', authLimiter, requireOwner, async (_req, res) => {
     db = {
       ...db,
       instagramAuth: undefined,
@@ -2338,7 +2516,7 @@ async function startServer() {
   });
 
   // Instagram Graph API connection status endpoint (detailed config strictly for authenticated owner)
-  app.get('/api/instagram/status', (req, res) => {
+  app.get('/api/instagram/status', readLimiter, (req, res) => {
     const token = extractBearerToken(req);
     const isAuthenticatedOwner = verifyOwnerToken(token);
     const hasEnvToken = Boolean(
@@ -2394,7 +2572,7 @@ async function startServer() {
   });
 
   // Update portfolio configuration (Owner-only, schema & URL sanitized)
-  app.put('/api/owner/portfolio', requireOwner, (req, res) => {
+  app.put('/api/owner/portfolio', writeLimiter, requireOwner, (req, res) => {
     const incoming = req.body as Partial<PortfolioState> | undefined;
     if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
       res.status(400).json({ error: 'Invalid portfolio payload.' });
@@ -2774,7 +2952,7 @@ async function startServer() {
   });
 
   // Public Gallery upload file serving (strict filename + path confinement)
-  app.get('/api/gallery-uploads/:filename', (req, res) => {
+  app.get('/api/gallery-uploads/:filename', staticLimiter, (req, res) => {
     const filename = String(req.params.filename || '');
     if (!/^[a-f0-9-]{8,64}\.(jpg|jpeg|png|webp)$/i.test(filename)) {
       res.status(400).json({ error: 'Invalid image name.' });
@@ -2794,7 +2972,7 @@ async function startServer() {
   });
 
   // Public Gallery photo heart reaction endpoint (rate-limited)
-  app.post('/api/gallery/:id/like', (req, res) => {
+  app.post('/api/gallery/:id/like', publicWriteLimiter, (req, res) => {
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     if (!checkGalleryLikeRateLimit(clientIp)) {
       res.status(429).json({ error: 'Too many reactions. Please wait a moment.' });
@@ -2822,7 +3000,7 @@ async function startServer() {
   });
 
   // Owner-only Gallery CRUD (supports safe URL or compressed image upload)
-  app.post('/api/owner/gallery', requireOwner, idempotencyGuard, (req, res) => {
+  app.post('/api/owner/gallery', writeLimiter, requireOwner, idempotencyGuard, (req, res) => {
     const photos = db.portfolio.galleryPhotos ?? [];
     if (photos.length >= 60) {
       res.status(400).json({ error: 'Gallery limit of 60 photos reached.' });
@@ -2897,7 +3075,7 @@ async function startServer() {
     res.status(201).json({ ok: true, photo: newPhoto, galleryPhotos: nextPhotos });
   });
 
-  app.patch('/api/owner/gallery/:id', requireOwner, (req, res) => {
+  app.patch('/api/owner/gallery/:id', writeLimiter, requireOwner, (req, res) => {
     const id = String(req.params.id || '').trim();
     const photos = db.portfolio.galleryPhotos ?? [];
     const target = photos.find((p) => p.id === id);
@@ -2937,7 +3115,7 @@ async function startServer() {
     res.json({ ok: true, galleryPhotos: nextPhotos });
   });
 
-  app.delete('/api/owner/gallery/:id', requireOwner, (req, res) => {
+  app.delete('/api/owner/gallery/:id', writeLimiter, requireOwner, (req, res) => {
     const id = String(req.params.id || '').trim();
     const photos = db.portfolio.galleryPhotos ?? [];
     const target = photos.find((p) => p.id === id);
@@ -2970,7 +3148,7 @@ async function startServer() {
   });
 
   // Owner-only Weekly AI Flock Digest status, schedule, generation, and sending
-  app.get('/api/owner/digest', requireOwner, (_req, res) => {
+  app.get('/api/owner/digest', readLimiter, requireOwner, (_req, res) => {
     const digest = ensureWeeklyDigestConfig();
     const delivery = getEmailDeliveryConfig();
     res.json({
@@ -2990,7 +3168,7 @@ async function startServer() {
     });
   });
 
-  app.put('/api/owner/digest/schedule', requireOwner, (req, res) => {
+  app.put('/api/owner/digest/schedule', writeLimiter, requireOwner, (req, res) => {
     const digest = ensureWeeklyDigestConfig();
     const nextSchedule = validateWeeklyDigestScheduleInput(
       (req.body ?? {}) as Record<string, unknown>,
@@ -3011,7 +3189,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/owner/digest/generate', requireOwner, async (_req, res) => {
+  app.post('/api/owner/digest/generate', writeLimiter, requireOwner, async (_req, res) => {
     try {
       const draft = await generateAiWeeklyDigestDraft();
       res.json({ ok: true, currentDraft: draft });
@@ -3022,7 +3200,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/owner/digest/send', requireOwner, idempotencyGuard, async (req, res) => {
+  app.post('/api/owner/digest/send', writeLimiter, requireOwner, idempotencyGuard, async (req, res) => {
     const digest = ensureWeeklyDigestConfig();
     const incomingDraft = req.body?.draft
       ? sanitizeDigestDraft(
@@ -3094,7 +3272,7 @@ async function startServer() {
   });
 
   // Public signed one-click unsubscribe link for weekly Flock emails
-  app.get('/api/unsubscribe', (req, res) => {
+  app.get('/api/unsubscribe', publicWriteLimiter, (req, res) => {
     const token = typeof req.query.token === 'string' ? req.query.token : '';
     const email = verifyUnsubscribeToken(token);
     if (!email) {
@@ -3141,7 +3319,7 @@ async function startServer() {
   });
 
   // Public write-only analytics ingestion (visitors record views/clicks without seeing insights)
-  app.post('/api/analytics/event', (req, res) => {
+  app.post('/api/analytics/event', publicWriteLimiter, (req, res) => {
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     if (!checkAnalyticsEventRateLimit(clientIp)) {
       res.status(429).json({ error: 'Too many analytics events. Please slow down.' });
@@ -3182,7 +3360,7 @@ async function startServer() {
   });
 
   // Public newsletter/flock subscribe endpoint
-  app.post('/api/subscribe', idempotencyGuard, (req, res) => {
+  app.post('/api/subscribe', publicWriteLimiter, idempotencyGuard, (req, res) => {
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     if (!checkSubscribeRateLimit(clientIp)) {
       res.status(429).json({ error: 'Too many requests. Please wait a few minutes and try again.' });
@@ -3225,7 +3403,7 @@ async function startServer() {
   });
 
   // Public sponsor & collab inquiry endpoint (strictly validated & rate-limited)
-  app.post('/api/collab-inquiry', idempotencyGuard, (req, res) => {
+  app.post('/api/collab-inquiry', publicWriteLimiter, idempotencyGuard, (req, res) => {
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     if (!checkCollabRateLimit(clientIp)) {
       res.status(429).json({ error: 'Too many inquiries sent recently. Please try again in a few minutes.' });
@@ -3271,7 +3449,7 @@ async function startServer() {
   });
 
   // Owner-only: mark a collab inquiry reviewed or remove it
-  app.patch('/api/owner/collab-inquiries/:id', requireOwner, (req, res) => {
+  app.patch('/api/owner/collab-inquiries/:id', writeLimiter, requireOwner, (req, res) => {
     const id = String(req.params.id || '').trim();
     const nextStatus: 'new' | 'reviewed' =
       req.body?.status === 'reviewed' ? 'reviewed' : 'new';
@@ -3298,7 +3476,7 @@ async function startServer() {
     res.json({ ok: true, collabInquiries: updated });
   });
 
-  app.delete('/api/owner/collab-inquiries/:id', requireOwner, (req, res) => {
+  app.delete('/api/owner/collab-inquiries/:id', writeLimiter, requireOwner, (req, res) => {
     const id = String(req.params.id || '').trim();
     const existing = db.portfolio.analytics.collabInquiries ?? [];
     const updated = existing.filter((item) => item.id !== id);
@@ -3317,7 +3495,7 @@ async function startServer() {
   });
 
   // Owner-only private analytics & insights
-  app.get('/api/analytics', requireOwner, (_req, res) => {
+  app.get('/api/analytics', readLimiter, requireOwner, (_req, res) => {
     res.json({
       analytics: db.portfolio.analytics,
       links: db.portfolio.links,
@@ -3325,7 +3503,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/analytics/reset', requireOwner, (_req, res) => {
+  app.post('/api/analytics/reset', writeLimiter, requireOwner, (_req, res) => {
     const cleared = resetAnalyticsCounters(db.portfolio);
     cleared.analytics.subscribers = db.portfolio.analytics.subscribers;
     cleared.analytics.collabInquiries = db.portfolio.analytics.collabInquiries ?? [];
@@ -3335,7 +3513,7 @@ async function startServer() {
   });
 
   // Owner feedback submission endpoint
-  app.post('/api/owner/feedback', requireOwner, (req, res) => {
+  app.post('/api/owner/feedback', writeLimiter, requireOwner, (req, res) => {
     const category =
       typeof req.body?.category === 'string' && req.body.category.trim()
         ? req.body.category.trim().slice(0, 60)
@@ -3376,7 +3554,7 @@ async function startServer() {
   });
 
   // Server-side Creator Insights Assistant powered by @google/genai (Owner-only)
-  app.post('/api/assistant/ask', requireOwner, async (req, res) => {
+  app.post('/api/assistant/ask', writeLimiter, requireOwner, async (req, res) => {
     const question =
       typeof req.body?.question === 'string' ? req.body.question.trim().slice(0, 600) : '';
     if (!question) {
@@ -3468,7 +3646,7 @@ async function startServer() {
   });
 
   // Link Dropper server-side metadata extractor (Owner-only + SSRF guarded)
-  app.post('/api/extract-link', requireOwner, async (req, res) => {
+  app.post('/api/extract-link', writeLimiter, requireOwner, async (req, res) => {
     const rawUrl = typeof req.body?.url === 'string' ? req.body.url : '';
     const check = validateExternalDropUrl(rawUrl);
     if (!check.valid) {
@@ -3510,7 +3688,7 @@ async function startServer() {
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    app.get('*', staticLimiter, (_req, res) => {
       res.sendFile(path.resolve(distDir, 'index.html'));
     });
   }
