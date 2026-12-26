@@ -10,6 +10,8 @@ import {
 test('resolveFlockAccentPreset maps every ThemeId in light and dark mode', () => {
   assert.equal(resolveFlockAccentPreset(ThemeId.Botanical, false), 'emerald-aurora');
   assert.equal(resolveFlockAccentPreset(ThemeId.Botanical, true), 'emerald-aurora');
+  assert.equal(resolveFlockAccentPreset(ThemeId.Christmas, false), 'emerald-aurora');
+  assert.equal(resolveFlockAccentPreset(ThemeId.Christmas, true), 'crimson-rose');
   assert.equal(resolveFlockAccentPreset(ThemeId.Minimalist, false), 'midnight-noir');
   assert.equal(resolveFlockAccentPreset(ThemeId.Retro, true), 'emerald-aurora');
   assert.equal(resolveFlockAccentPreset(ThemeId.Cyberpunk, false), 'cobalt-sky');

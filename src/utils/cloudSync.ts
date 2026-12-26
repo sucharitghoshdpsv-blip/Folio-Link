@@ -5,6 +5,7 @@ import {
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   orderBy,
   query,
   serverTimestamp,
@@ -12,6 +13,7 @@ import {
   updateDoc,
   where,
   writeBatch,
+  type QueryDocumentSnapshot,
   type Timestamp,
 } from 'firebase/firestore';
 import type { User } from 'firebase/auth';
@@ -25,21 +27,35 @@ import {
 import type {
   CollabInquiryEntry,
   GalleryPhoto,
+  PasswordProtectionConfig,
   PortfolioState,
   PublicPortfolioPayload,
   SubscriberEntry,
+  WeeklyDigestConfig,
+  WeeklyDigestDraft,
+  WeeklyDigestHistoryEntry,
+  WeeklyDigestSchedule,
 } from '../types/portfolio';
-import type { CloudPrivateAnalyticsData } from './cloudMerge';
-import { SEED_GALLERY_PHOTOS } from './galleryAndDigest';
+import type { CloudPrivateAnalyticsData, StudioAuthHashPair } from './cloudMerge';
+import {
+  DEFAULT_WEEKLY_DIGEST_SCHEDULE,
+  SEED_GALLERY_PHOTOS,
+} from './galleryAndDigest';
 
 const PUBLIC_HUB_DOC_PATH = 'public_hub/main';
 const GALLERY_COLLECTION = 'gallery_photos';
 const SUBSCRIBERS_COLLECTION = 'subscribers';
 const COLLAB_COLLECTION = 'collab_inquiries';
 const OWNER_PRIVATE_DOC_PATH = 'owner_private/analytics';
+const OWNER_DIGEST_DOC_PATH = 'owner_digest/weekly';
 
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const SAFE_SHA256_REGEX = /^[a-fA-F0-9]{64}$/;
+const SAFE_SCRYPT_HASH_REGEX = /^[a-fA-F0-9]{128}$/;
+const SAFE_SALT_REGEX = /^[a-fA-F0-9]{32}$/;
+
+let cachedStudioAuth: StudioAuthHashPair | null = null;
 
 function sanitizeDocId(raw: string, fallbackPrefix: string): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
@@ -75,6 +91,97 @@ function toIsoTimestamp(value: unknown, fallback = new Date().toISOString()): st
   return fallback;
 }
 
+function sanitizeSecurityPayload(
+  security: Partial<PasswordProtectionConfig> | undefined,
+): PasswordProtectionConfig | undefined {
+  if (!security || typeof security !== 'object') return undefined;
+  const hash = typeof security.passcodeHash === 'string' ? security.passcodeHash.trim() : '';
+  if (!SAFE_SHA256_REGEX.test(hash)) return undefined;
+  return {
+    fullSiteLocked: Boolean(security.fullSiteLocked),
+    passcodeHash: hash.toLowerCase(),
+    hint: String(security.hint || '').trim().slice(0, 140),
+    isDefaultDemoCode: Boolean(security.isDefaultDemoCode),
+  };
+}
+
+function sanitizeStudioAuth(
+  studioAuth: Partial<StudioAuthHashPair> | undefined | null,
+): StudioAuthHashPair | undefined {
+  if (!studioAuth || typeof studioAuth !== 'object') return undefined;
+  const hash = typeof studioAuth.passcodeHash === 'string' ? studioAuth.passcodeHash.trim() : '';
+  const salt = typeof studioAuth.salt === 'string' ? studioAuth.salt.trim() : '';
+  if (!SAFE_SCRYPT_HASH_REGEX.test(hash) || !SAFE_SALT_REGEX.test(salt)) {
+    return undefined;
+  }
+  return {
+    passcodeHash: hash.toLowerCase(),
+    salt: salt.toLowerCase(),
+  };
+}
+
+function parsePublicHubSnapshot(
+  data: Record<string, unknown>,
+): Partial<PublicPortfolioPayload> {
+  const securityRaw =
+    data.security && typeof data.security === 'object'
+      ? sanitizeSecurityPayload(data.security as Partial<PasswordProtectionConfig>)
+      : undefined;
+
+  return {
+    version: typeof data.version === 'number' ? data.version : undefined,
+    theme: data.theme as PublicPortfolioPayload['theme'] | undefined,
+    darkMode: typeof data.darkMode === 'boolean' ? data.darkMode : undefined,
+    qrColorStyle: data.qrColorStyle === 'classic' ? 'classic' : 'theme',
+    profile: data.profile as PublicPortfolioPayload['profile'] | undefined,
+    customDomain: data.customDomain as PublicPortfolioPayload['customDomain'] | undefined,
+    seo: data.seo as PublicPortfolioPayload['seo'] | undefined,
+    youtubeSync: data.youtubeSync as PublicPortfolioPayload['youtubeSync'] | undefined,
+    security: securityRaw,
+    links: Array.isArray(data.links)
+      ? (data.links as PublicPortfolioPayload['links'])
+      : undefined,
+    socials: Array.isArray(data.socials)
+      ? (data.socials as PublicPortfolioPayload['socials'])
+      : undefined,
+    publicSocialStats: Array.isArray(data.publicSocialStats)
+      ? (data.publicSocialStats as PublicPortfolioPayload['publicSocialStats'])
+      : undefined,
+  };
+}
+
+function parseGalleryPhotoDocs(docs: QueryDocumentSnapshot[]): GalleryPhoto[] {
+  return docs
+    .map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return {
+        sortOrder: typeof data.sortOrder === 'number' ? data.sortOrder : 999,
+        photo: {
+          id: String(data.id || d.id),
+          title: String(data.title || 'Coco Moment'),
+          caption: String(data.caption || ''),
+          imageUrl: String(data.imageUrl || ''),
+          birdTag:
+            data.birdTag === 'coco' ||
+            data.birdTag === 'mico' ||
+            data.birdTag === 'duo'
+              ? data.birdTag
+              : 'coco',
+          dateLabel: String(data.dateLabel || ''),
+          objectPosition:
+            typeof data.objectPosition === 'string'
+              ? data.objectPosition
+              : 'object-center',
+          likes: typeof data.likes === 'number' ? data.likes : 0,
+          visible: data.visible !== false,
+          createdAt: toIsoTimestamp(data.createdAt),
+        } satisfies GalleryPhoto,
+      };
+    })
+    .sort((a, b) => a.sortOrder - b.sortOrder)
+    .map((item) => item.photo);
+}
+
 export function isVerifiedOwnerGoogleUser(user: User | null | undefined): boolean {
   if (!user) return false;
   return Boolean(
@@ -84,12 +191,18 @@ export function isVerifiedOwnerGoogleUser(user: User | null | undefined): boolea
   );
 }
 
+export function setCachedStudioAuth(studioAuth: StudioAuthHashPair | null): void {
+  cachedStudioAuth = sanitizeStudioAuth(studioAuth) ?? null;
+}
+
 export function buildBlueprintPublicHubPayload(
   state: PortfolioState,
   ownerUid: string,
 ) {
   const cleanTheme = sanitizeDocId(state.theme || 'botanical', 'botanical').slice(0, 40);
   const cleanOwnerUid = sanitizeDocId(ownerUid, 'owner');
+  const cleanSecurity = sanitizeSecurityPayload(state.security);
+
   return stripUndefinedDeep({
     version: Math.min(100, Math.max(1, Number(state.version) || 4)),
     theme: cleanTheme,
@@ -103,6 +216,7 @@ export function buildBlueprintPublicHubPayload(
       lastSyncedAt: null,
       weeklyAutoSync: true,
     },
+    ...(cleanSecurity ? { security: cleanSecurity } : {}),
     links: state.links.slice(0, 80).map(({ clicks: _c, ...rest }) => rest),
     socials: state.socials.slice(0, 20).map(({ clicks: _c, ...rest }) => rest),
     publicSocialStats: (
@@ -128,7 +242,7 @@ function buildBlueprintGalleryPhoto(
     id: safeId,
     title: String(photo.title || 'Untitled Moment').trim().slice(0, 80),
     caption: String(photo.caption || '').trim().slice(0, 260),
-    imageUrl: String(photo.imageUrl || '').trim().slice(0, 1000),
+    imageUrl: String(photo.imageUrl || '').trim().slice(0, 300000),
     birdTag,
     dateLabel: String(photo.dateLabel || '').trim().slice(0, 32),
     objectPosition: String(photo.objectPosition || 'object-center')
@@ -156,30 +270,9 @@ export async function fetchCloudPublicHub(): Promise<CloudPublicHubData> {
   try {
     const hubSnap = await getDoc(doc(db, PUBLIC_HUB_DOC_PATH));
     if (hubSnap.exists()) {
-      const data = hubSnap.data() as Record<string, unknown>;
-      out.hub = {
-        version: typeof data.version === 'number' ? data.version : undefined,
-        theme: data.theme as PublicPortfolioPayload['theme'] | undefined,
-        darkMode: typeof data.darkMode === 'boolean' ? data.darkMode : undefined,
-        qrColorStyle:
-          data.qrColorStyle === 'classic' ? 'classic' : 'theme',
-        profile: data.profile as PublicPortfolioPayload['profile'] | undefined,
-        customDomain: data.customDomain as PublicPortfolioPayload['customDomain'] | undefined,
-        seo: data.seo as PublicPortfolioPayload['seo'] | undefined,
-        youtubeSync: data.youtubeSync as PublicPortfolioPayload['youtubeSync'] | undefined,
-        links: Array.isArray(data.links)
-          ? (data.links as PublicPortfolioPayload['links'])
-          : undefined,
-        socials: Array.isArray(data.socials)
-          ? (data.socials as PublicPortfolioPayload['socials'])
-          : undefined,
-        publicSocialStats: Array.isArray(data.publicSocialStats)
-          ? (data.publicSocialStats as PublicPortfolioPayload['publicSocialStats'])
-          : undefined,
-      };
+      out.hub = parsePublicHubSnapshot(hubSnap.data() as Record<string, unknown>);
     }
   } catch (err) {
-    // Allow graceful fallback if Firestore isn't seeded or transiently unavailable
     console.warn('Could not read cloud public hub:', err);
   }
 
@@ -191,42 +284,68 @@ export async function fetchCloudPublicHub(): Promise<CloudPublicHubData> {
     );
     const snap = await getDocs(q);
     if (!snap.empty) {
-      const photos = snap.docs
-        .map((d) => {
-          const data = d.data() as Record<string, unknown>;
-          return {
-            sortOrder: typeof data.sortOrder === 'number' ? data.sortOrder : 999,
-            photo: {
-              id: String(data.id || d.id),
-              title: String(data.title || 'Coco Moment'),
-              caption: String(data.caption || ''),
-              imageUrl: String(data.imageUrl || ''),
-              birdTag:
-                data.birdTag === 'coco' ||
-                data.birdTag === 'mico' ||
-                data.birdTag === 'duo'
-                  ? data.birdTag
-                  : 'coco',
-              dateLabel: String(data.dateLabel || ''),
-              objectPosition:
-                typeof data.objectPosition === 'string'
-                  ? data.objectPosition
-                  : 'object-center',
-              likes: typeof data.likes === 'number' ? data.likes : 0,
-              visible: data.visible !== false,
-              createdAt: toIsoTimestamp(data.createdAt),
-            } satisfies GalleryPhoto,
-          };
-        })
-        .sort((a, b) => a.sortOrder - b.sortOrder)
-        .map((item) => item.photo);
-      out.galleryPhotos = photos;
+      out.galleryPhotos = parseGalleryPhotoDocs(snap.docs);
     }
   } catch (err) {
     console.warn('Could not read cloud gallery photos:', err);
   }
 
   return out;
+}
+
+/**
+ * Subscribes live to `public_hub/main` so owner edits (links, theme, bio, visitor lock, passcodeHash, hint)
+ * propagate automatically across all open servers and visitor browsers.
+ */
+export function subscribeCloudPublicHub(
+  onHubUpdate: (hub: Partial<PublicPortfolioPayload>) => void,
+  onError?: (err: unknown) => void,
+): () => void {
+  return onSnapshot(
+    doc(db, PUBLIC_HUB_DOC_PATH),
+    (snap) => {
+      if (!snap.exists()) return;
+      onHubUpdate(parsePublicHubSnapshot(snap.data() as Record<string, unknown>));
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.GET, PUBLIC_HUB_DOC_PATH);
+      } catch (wrapped) {
+        onError?.(wrapped);
+      }
+    },
+  );
+}
+
+/**
+ * Subscribes live to gallery photos (bounded to 60) so photo additions, hides, deletions, and likes
+ * stay in sync across servers.
+ */
+export function subscribeCloudGalleryPhotos(
+  isOwnerMode: boolean,
+  onPhotosUpdate: (photos: GalleryPhoto[]) => void,
+  onError?: (err: unknown) => void,
+): () => void {
+  const q = isOwnerMode
+    ? query(collection(db, GALLERY_COLLECTION), limit(60))
+    : query(
+        collection(db, GALLERY_COLLECTION),
+        where('visible', '==', true),
+        limit(60),
+      );
+  return onSnapshot(
+    q,
+    (snap) => {
+      onPhotosUpdate(parseGalleryPhotoDocs(snap.docs));
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, GALLERY_COLLECTION);
+      } catch (wrapped) {
+        onError?.(wrapped);
+      }
+    },
+  );
 }
 
 /**
@@ -378,35 +497,7 @@ export async function bootstrapCloudStoreIfNeeded(
     );
     const allCloudPhotos = ownerPhotosSnap.empty
       ? publicData.galleryPhotos
-      : ownerPhotosSnap.docs
-          .map((d) => {
-            const data = d.data() as Record<string, unknown>;
-            return {
-              sortOrder: typeof data.sortOrder === 'number' ? data.sortOrder : 999,
-              photo: {
-                id: String(data.id || d.id),
-                title: String(data.title || 'Coco Moment'),
-                caption: String(data.caption || ''),
-                imageUrl: String(data.imageUrl || ''),
-                birdTag:
-                  data.birdTag === 'coco' ||
-                  data.birdTag === 'mico' ||
-                  data.birdTag === 'duo'
-                    ? data.birdTag
-                    : 'coco',
-                dateLabel: String(data.dateLabel || ''),
-                objectPosition:
-                  typeof data.objectPosition === 'string'
-                    ? data.objectPosition
-                    : 'object-center',
-                likes: typeof data.likes === 'number' ? data.likes : 0,
-                visible: data.visible !== false,
-                createdAt: toIsoTimestamp(data.createdAt),
-              } satisfies GalleryPhoto,
-            };
-          })
-          .sort((a, b) => a.sortOrder - b.sortOrder)
-          .map((item) => item.photo);
+      : parseGalleryPhotoDocs(ownerPhotosSnap.docs);
 
     const [subsSnap, inqSnap, privateSnap] = await Promise.all([
       getDocs(
@@ -454,13 +545,23 @@ export async function bootstrapCloudStoreIfNeeded(
         ? (privateSnap.data() as CloudPrivateAnalyticsData)
         : undefined;
 
+    const syncedAuth = sanitizeStudioAuth(cloudPrivateAnalytics?.studioAuth);
+    if (syncedAuth) {
+      cachedStudioAuth = syncedAuth;
+    }
+
     return {
       seeded: false,
       cloudHub: publicData.hub,
       cloudPhotos: allCloudPhotos,
       cloudSubscribers,
       cloudInquiries,
-      cloudPrivateAnalytics,
+      cloudPrivateAnalytics: cloudPrivateAnalytics
+        ? {
+            ...cloudPrivateAnalytics,
+            ...(syncedAuth ? { studioAuth: syncedAuth } : {}),
+          }
+        : undefined,
     };
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, PUBLIC_HUB_DOC_PATH);
@@ -481,10 +582,19 @@ export async function syncOwnerPublicHubToCloud(state: PortfolioState): Promise<
   }
 }
 
-export async function syncOwnerAnalyticsToCloud(state: PortfolioState): Promise<void> {
+export async function syncOwnerAnalyticsToCloud(
+  state: PortfolioState,
+  studioAuthOverride?: StudioAuthHashPair | null,
+): Promise<void> {
   const user = auth.currentUser;
   if (!isVerifiedOwnerGoogleUser(user) || !user) return;
   const ownerUid = sanitizeDocId(user.uid, 'owner');
+
+  const studioAuth =
+    sanitizeStudioAuth(studioAuthOverride) ?? cachedStudioAuth ?? undefined;
+  if (studioAuth) {
+    cachedStudioAuth = studioAuth;
+  }
 
   const linkClicks: Record<string, number> = {};
   for (const link of state.links) {
@@ -508,12 +618,23 @@ export async function syncOwnerAnalyticsToCloud(state: PortfolioState): Promise<
       dailyHistory: stripUndefinedDeep((state.analytics.dailyHistory ?? []).slice(-90)),
       connectedSocialIds: (state.insightsConfig?.connectedSocialIds ?? []).slice(0, 20),
       completedChecklistIds: (state.insightsConfig?.completedChecklistIds ?? []).slice(0, 40),
+      ...(studioAuth ? { studioAuth } : {}),
       ownerUid,
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, OWNER_PRIVATE_DOC_PATH);
   }
+}
+
+export async function syncStudioAuthToCloud(
+  state: PortfolioState,
+  studioAuth: StudioAuthHashPair,
+): Promise<void> {
+  const clean = sanitizeStudioAuth(studioAuth);
+  if (!clean) return;
+  cachedStudioAuth = clean;
+  await syncOwnerAnalyticsToCloud(state, clean);
 }
 
 export async function syncGalleryPhotosDiffToCloud(
@@ -552,6 +673,8 @@ export async function syncGalleryPhotosDiffToCloud(
       prevEntry?.prevIdx !== idx ||
       prev.title !== photo.title ||
       prev.caption !== photo.caption ||
+      prev.imageUrl !== photo.imageUrl ||
+      prev.objectPosition !== photo.objectPosition ||
       prev.visible !== photo.visible ||
       prev.birdTag !== photo.birdTag ||
       prev.dateLabel !== photo.dateLabel ||
@@ -561,7 +684,7 @@ export async function syncGalleryPhotosDiffToCloud(
       batch.update(doc(db, GALLERY_COLLECTION, safeId), {
         title: String(photo.title || '').trim().slice(0, 80),
         caption: String(photo.caption || '').trim().slice(0, 260),
-        imageUrl: String(photo.imageUrl || '').trim().slice(0, 1000),
+        imageUrl: String(photo.imageUrl || '').trim().slice(0, 300000),
         birdTag:
           photo.birdTag === 'coco' ||
           photo.birdTag === 'mico' ||
@@ -616,5 +739,51 @@ export async function deleteCloudCollabInquiry(inquiryId: string): Promise<void>
     await deleteDoc(doc(db, COLLAB_COLLECTION, safeId));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `${COLLAB_COLLECTION}/${safeId}`);
+  }
+}
+
+export async function fetchCloudOwnerDigest(): Promise<WeeklyDigestConfig | undefined> {
+  const user = auth.currentUser;
+  if (!isVerifiedOwnerGoogleUser(user)) return undefined;
+  try {
+    const snap = await getDoc(doc(db, OWNER_DIGEST_DOC_PATH));
+    if (!snap.exists()) return undefined;
+    const data = snap.data() as Record<string, unknown>;
+    const rawSchedule = (data.schedule ?? {}) as Partial<WeeklyDigestSchedule>;
+    const rawDraft = (data.currentDraft ?? null) as WeeklyDigestDraft | null;
+    const rawHistory = Array.isArray(data.history)
+      ? (data.history as WeeklyDigestHistoryEntry[])
+      : [];
+    return {
+      schedule: {
+        ...DEFAULT_WEEKLY_DIGEST_SCHEDULE,
+        ...rawSchedule,
+      },
+      currentDraft: rawDraft,
+      history: rawHistory.slice(0, 30),
+    };
+  } catch (err) {
+    console.warn('Could not load cloud weekly digest:', err);
+    return undefined;
+  }
+}
+
+export async function syncOwnerDigestToCloud(config: WeeklyDigestConfig): Promise<void> {
+  const user = auth.currentUser;
+  if (!isVerifiedOwnerGoogleUser(user) || !user) return;
+  const ownerUid = sanitizeDocId(user.uid, 'owner');
+  try {
+    await setDoc(doc(db, OWNER_DIGEST_DOC_PATH), stripUndefinedDeep({
+      schedule: {
+        ...DEFAULT_WEEKLY_DIGEST_SCHEDULE,
+        ...config.schedule,
+      },
+      currentDraft: config.currentDraft ?? null,
+      history: (config.history ?? []).slice(0, 20),
+      ownerUid,
+      updatedAt: serverTimestamp(),
+    }));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, OWNER_DIGEST_DOC_PATH);
   }
 }

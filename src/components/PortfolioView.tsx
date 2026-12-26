@@ -11,7 +11,9 @@ import {
   Play,
   QrCode,
   RefreshCw,
+  Search,
   Unlock,
+  X,
 } from 'lucide-react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import QRCode from 'qrcode';
@@ -19,6 +21,8 @@ import { ProfileCard } from '@/components/ui/profile-card';
 import { NewsletterBanner } from '@/components/ui/newsletter-banner';
 import { CocoScrollHero } from './CocoScrollHero';
 import { CocoMicoGallery } from './CocoMicoGallery';
+import { SantaHatAccent } from './ChristmasAtmosphere';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { ThemeTokens } from '../data/themes';
 import {
   resolveFlockBannerConfig,
@@ -40,6 +44,7 @@ import {
   supportsSocialHoverPopup,
 } from '../utils/socialHover';
 import { resolveSocialFollowerDisplay } from '../utils/socialSync';
+import { mergeFresherSocialPlatforms } from '../utils/cloudMerge';
 import { parseYoutubeEmbedInfo } from '../utils/youtubeEmbed';
 import { SocialPlatformIcon } from './SocialIcons';
 
@@ -94,6 +99,8 @@ export function PortfolioView({
   onOpenManageGallery,
 }: PortfolioViewProps) {
   const [filter, setFilter] = useState<'all' | 'video' | 'social' | 'other'>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const debouncedSearch = useDebouncedValue(searchQuery, 250);
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
   const [copiedEmail, setCopiedEmail] = useState(false);
   const [copiedWebsiteLink, setCopiedWebsiteLink] = useState(false);
@@ -152,17 +159,30 @@ export function PortfolioView({
       active = false;
     };
   }, [siteShareUrl, qrFgColor, qrBgColor]);
+  const normalizedSearch = debouncedSearch.trim().toLowerCase();
   const visibleLinks = state.links.filter((link) => {
     if (!link.visible) return false;
-    return matchesCategoryFilter(link.category, filter);
+    if (!matchesCategoryFilter(link.category, filter)) return false;
+    if (!normalizedSearch) return true;
+    const haystack = [
+      link.title,
+      link.subtitle,
+      link.category,
+      link.metricLabel,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+    return haystack.includes(normalizedSearch);
   });
 
   const featuredLinks = visibleLinks.filter((l) => l.featured);
   const directoryLinks = visibleLinks.filter((l) => !l.featured);
   const enabledSocials = state.socials.filter((s) => s.enabled);
-  const socialMetrics = state.insightsConfig?.liveSocialMetrics?.platforms?.length
-    ? state.insightsConfig.liveSocialMetrics.platforms
-    : state.publicSocialStats;
+  const socialMetrics = mergeFresherSocialPlatforms(
+    state.publicSocialStats,
+    state.insightsConfig?.liveSocialMetrics?.platforms,
+  );
 
   const isForcedMobile = forcedViewport === DeviceViewport.Mobile;
 
@@ -340,18 +360,18 @@ export function PortfolioView({
         whileInView={{ opacity: 1, y: 0 }}
         viewport={{ once: true, amount: 0.06 }}
         transition={{ duration: 0.6, ease: [0.22, 1, 0.36, 1] }}
-        className={`w-full space-y-8 px-5 py-6 sm:px-6 sm:py-10 ${theme.bodyFontClass}`}
+        className={`w-full space-y-6 sm:space-y-8 px-4 py-5 sm:px-6 sm:py-10 ${theme.bodyFontClass}`}
       >
         {/* Top Hero Card: Coco Identity, Handle, Bio, CTA, Verified Socials, Subscribe & Contact */}
         <aside className={leftColClass}>
           <div
-            className={`${theme.cardBorderWidthClass} p-6 ${isForcedMobile ? '' : 'sm:p-8 lg:p-10'} transition-colors duration-200 ${palette.surface} ${palette.border} ${theme.radiusClass} ${theme.cardShadowClass}`}
+            className={`${theme.cardBorderWidthClass} p-5 ${isForcedMobile ? '' : 'sm:p-8 lg:p-10'} transition-colors duration-200 ${palette.surface} ${palette.border} ${theme.radiusClass} ${theme.cardShadowClass}`}
           >
             <div className="flex flex-col items-center text-center gap-4">
-              <div className="relative shrink-0">
+              <div className="relative shrink-0 group coco-avatar-float cursor-pointer">
                 {/* Glow behind avatar */}
                 <div
-                  className="absolute -inset-2.5 rounded-full opacity-60 transition-opacity duration-300 dark:opacity-80"
+                  className="absolute -inset-2.5 rounded-full opacity-60 transition-all duration-300 group-hover:opacity-95 group-hover:scale-105 dark:opacity-80"
                   style={{
                     backgroundColor: theme.accentHex,
                     filter: 'blur(22px)',
@@ -359,20 +379,19 @@ export function PortfolioView({
                   aria-hidden="true"
                 />
                 <div
-                  className={`relative ${isForcedMobile ? 'h-28 w-28' : 'h-32 w-32 sm:h-40 sm:w-40'} overflow-hidden border-2 ${palette.surfaceSubtle} ${palette.border} rounded-full`}
-                  style={{
-                    boxShadow: `0 0 36px -4px ${theme.accentHex}88`,
-                  }}
+                  className={`coco-avatar-frame relative ${isForcedMobile ? 'h-28 w-28' : 'h-32 w-32 sm:h-40 sm:w-40'} overflow-hidden border-2 ${palette.surfaceSubtle} ${palette.border} rounded-full`}
                 >
                   {!failedImages['avatar'] && sanitizeSafeAssetUrl(state.profile.avatarUrl) ? (
                     <img
                       src={sanitizeSafeAssetUrl(state.profile.avatarUrl)!}
                       alt={`${state.profile.name} portrait`}
+                      loading="lazy"
+                      decoding="async"
                       referrerPolicy="no-referrer"
                       onError={() =>
                         setFailedImages((prev) => ({ ...prev, avatar: true }))
                       }
-                      className="h-full w-full object-cover"
+                      className="coco-avatar-img h-full w-full object-cover"
                     />
                   ) : (
                     <div
@@ -386,6 +405,9 @@ export function PortfolioView({
                     </div>
                   )}
                 </div>
+                {theme.id === ThemeId.Christmas && (
+                  <SantaHatAccent className="absolute -top-7 left-3 z-20 h-11 w-14 -rotate-12 sm:-top-8 sm:left-4 sm:h-12 sm:w-16" />
+                )}
               </div>
 
               <div className="min-w-0">
@@ -634,7 +656,7 @@ export function PortfolioView({
                   className={`flex items-center justify-between gap-2 border px-3 py-2 text-xs ${palette.surfaceSubtle} ${palette.border} ${theme.radiusClass}`}
                 >
                   <a
-                    href={`mailto:${state.profile.contactEmail}`}
+                    href={sanitizeHrefUrl(`mailto:${state.profile.contactEmail}`) ?? '#'}
                     className={`flex min-w-0 items-center gap-2 hover:underline ${palette.textPrimary}`}
                   >
                     <Mail className={`h-3.5 w-3.5 shrink-0 ${palette.accentText}`} aria-hidden="true" />
@@ -690,7 +712,31 @@ export function PortfolioView({
               })}
             </div>
 
-            <div className="flex items-center gap-2.5">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="relative flex-1 min-w-[180px] sm:flex-none sm:w-52">
+                <Search
+                  className={`pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 ${palette.textSecondary}`}
+                  aria-hidden="true"
+                />
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search links & videos..."
+                  aria-label="Search links and videos"
+                  className={`min-h-[38px] w-full border py-1.5 pl-8 pr-7 text-xs outline-none transition-colors focus:ring-2 ${palette.surface} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    aria-label="Clear search"
+                    className={`absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 transition-opacity hover:opacity-80 ${palette.textSecondary}`}
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                )}
+              </div>
               {onRefreshYoutube && (
                 <button
                   type="button"
@@ -723,15 +769,30 @@ export function PortfolioView({
               className={`${theme.cardBorderWidthClass} p-8 text-center ${palette.surface} ${palette.border} ${theme.radiusClass}`}
             >
               <p className={`text-sm font-medium ${palette.textPrimary}`}>
-                No links match this category yet.
+                {normalizedSearch
+                  ? `No links matched "${debouncedSearch.trim()}".`
+                  : 'No links match this category yet.'}
               </p>
-              <button
-                type="button"
-                onClick={() => setFilter('all')}
-                className={`mt-4 inline-flex items-center px-4 py-2 text-xs font-medium ${theme.radiusClass} ${palette.accentBg} ${palette.accentSolidText}`}
-              >
-                Show All Links
-              </button>
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                {normalizedSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    className={`inline-flex items-center border px-4 py-2 text-xs font-medium ${theme.radiusClass} ${palette.surface} ${palette.border} ${palette.textPrimary}`}
+                  >
+                    Clear Search
+                  </button>
+                )}
+                {filter !== 'all' && (
+                  <button
+                    type="button"
+                    onClick={() => setFilter('all')}
+                    className={`inline-flex items-center px-4 py-2 text-xs font-medium ${theme.radiusClass} ${palette.accentBg} ${palette.accentSolidText}`}
+                  >
+                    Show All Links
+                  </button>
+                )}
+              </div>
             </div>
           ) : (
             <>
@@ -755,6 +816,8 @@ export function PortfolioView({
                               <img
                                 src={sanitizeSafeAssetUrl(lead.thumbnail)!}
                                 alt={lead.title}
+                                loading="lazy"
+                                decoding="async"
                                 referrerPolicy="no-referrer"
                                 onError={() =>
                                   setFailedImages((prev) => ({ ...prev, [lead.id]: true }))
@@ -844,6 +907,8 @@ export function PortfolioView({
                                 <img
                                   src={sanitizeSafeAssetUrl(item.thumbnail)!}
                                   alt={item.title}
+                                  loading="lazy"
+                                  decoding="async"
                                   referrerPolicy="no-referrer"
                                   onError={() =>
                                     setFailedImages((prev) => ({
@@ -923,6 +988,8 @@ export function PortfolioView({
                               <img
                                 src={sanitizeSafeAssetUrl(item.thumbnail)!}
                                 alt=""
+                                loading="lazy"
+                                decoding="async"
                                 referrerPolicy="no-referrer"
                                 onError={() =>
                                   setFailedImages((prev) => ({
@@ -1007,15 +1074,15 @@ export function PortfolioView({
 
         {/* Flock Updates Interactive Newsletter Banner */}
         {onSubscribeEmail && (
-          <div className="col-span-1 w-full py-1">
+          <div className="col-span-1 -mx-4 sm:mx-0 w-auto sm:w-full py-1">
             <NewsletterBanner
               {...flockBannerConfig}
               interactiveForm
               allowReset
               className={
                 isForcedMobile
-                  ? '!min-h-[388px] !max-w-none !px-5 !pt-11 !pb-16'
-                  : '!max-w-none'
+                  ? '!min-h-[388px] !max-w-none !rounded-none !px-5 !pt-11 !pb-16'
+                  : '!max-w-none rounded-none sm:rounded-3xl'
               }
               onSubscribe={(email) => subscribeWithStatusAdapter(onSubscribeEmail, email)}
             />
@@ -1071,6 +1138,10 @@ export function PortfolioView({
                     <img
                       src={qrPngUrl}
                       alt={`QR code linking to ${siteShareUrl}`}
+                      loading="lazy"
+                      decoding="async"
+                      width={208}
+                      height={208}
                       className={`${isForcedMobile ? 'h-44 w-44' : 'h-48 w-48 sm:h-52 sm:w-52'} object-contain`}
                     />
                   ) : (
@@ -1133,6 +1204,8 @@ export function PortfolioView({
                               <img
                                 src={featuredOgThumb}
                                 alt="Social share preview card"
+                                loading="lazy"
+                                decoding="async"
                                 referrerPolicy="no-referrer"
                                 className="h-full w-full object-cover"
                               />

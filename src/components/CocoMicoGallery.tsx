@@ -246,7 +246,7 @@ export function CocoMicoGallery({
           No photos in this filter yet.
         </div>
       ) : (
-        <div className="relative -mx-5 sm:-mx-6 w-auto overflow-hidden">
+        <div className="relative -mx-4 sm:-mx-6 w-auto overflow-hidden">
           <PolaroidLineCarousel
             slides={slides}
             height={forcedMobile ? 460 : 530}
@@ -334,6 +334,8 @@ export function CocoMicoGallery({
                   <img
                     src={sanitizeSafeAssetUrl(activePhoto.imageUrl)!}
                     alt={activePhoto.title}
+                    loading="lazy"
+                    decoding="async"
                     className="h-full max-h-[56vh] md:max-h-[78vh] w-full object-contain"
                   />
                 )}

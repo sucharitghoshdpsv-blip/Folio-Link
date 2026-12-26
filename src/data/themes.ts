@@ -83,6 +83,48 @@ export const PORTFOLIO_THEMES: Record<ThemeId, ThemeTokens> = {
     accentHex: '#4D6328',
   },
 
+  [ThemeId.Christmas]: {
+    id: ThemeId.Christmas,
+    name: 'Christmas Pine & Holly',
+    tagline: 'Midnight spruce, frosted snow, cranberry holly, and warm candlelight gold',
+    displayFontClass: 'font-editorial',
+    bodyFontClass: 'font-body-dm',
+    light: {
+      canvas: 'bg-[#F5F8F5]',
+      surface: 'bg-[#FFFFFF]',
+      surfaceSubtle: 'bg-[#E9F0EA]',
+      textPrimary: 'text-[#13251D]',
+      textSecondary: 'text-[#3D544A]',
+      border: 'border-[#CFE0D5]',
+      linkHoverClass:
+        'hover:border-[#B3263A] hover:shadow-[0_14px_30px_-8px_rgba(179,38,58,0.28),0_0_0_1px_rgba(179,38,58,0.45)]',
+      accentBg: 'bg-[#B3263A] hover:bg-[#961E2F]',
+      accentText: 'text-[#B3263A]',
+      accentSolidText: 'text-[#FFFDFB]',
+      qrForeground: '#13251D',
+      qrBackground: '#FFFFFF',
+    },
+    dark: {
+      canvas: 'bg-[#0C1813]',
+      surface: 'bg-[#13231C]',
+      surfaceSubtle: 'bg-[#1C3329]',
+      textPrimary: 'text-[#F8F3E9]',
+      textSecondary: 'text-[#BDD1C6]',
+      border: 'border-[#2A473A]',
+      linkHoverClass:
+        'hover:border-[#E8B86D]/85 hover:shadow-[0_14px_32px_-8px_rgba(232,184,109,0.28),0_0_0_1px_rgba(200,51,73,0.48)]',
+      accentBg: 'bg-[#C83349] hover:bg-[#DC4359]',
+      accentText: 'text-[#EBBF75]',
+      accentSolidText: 'text-[#FFF9F3]',
+      qrForeground: '#F8F3E9',
+      qrBackground: '#13231C',
+    },
+    radiusClass: 'rounded-2xl',
+    cardBorderWidthClass: 'border',
+    cardShadowClass: 'shadow-none',
+    accentHex: '#B3263A',
+  },
+
   [ThemeId.Minimalist]: {
     id: ThemeId.Minimalist,
     name: 'Minimalist Editorial',
@@ -320,6 +362,20 @@ const VELARIS_PALETTES: Record<
       grain: 0.22,
     },
   },
+  [ThemeId.Christmas]: {
+    light: {
+      bg: '#F5F8F5',
+      colors: ['#E0EDE5', '#F3E3E4', '#EFECE0', '#F5F8F5'],
+      speed: 0.85,
+      grain: 0.14,
+    },
+    dark: {
+      bg: '#0C1813',
+      colors: ['#183B2C', '#4E1A24', '#3D2E16', '#0C1813'],
+      speed: 0.95,
+      grain: 0.22,
+    },
+  },
   [ThemeId.Minimalist]: {
     light: {
       bg: '#FAF9F6',
@@ -408,6 +464,7 @@ export interface LiquidGlassThemeConfig {
 
 const LIQUID_GLASS_DARK_ACCENTS: Record<ThemeId, string> = {
   [ThemeId.Botanical]: '#A3B86C',
+  [ThemeId.Christmas]: '#E8B86D',
   [ThemeId.Minimalist]: '#F59E0B',
   [ThemeId.Retro]: '#4ADE80',
   [ThemeId.Cyberpunk]: '#22D3EE',

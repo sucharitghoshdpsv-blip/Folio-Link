@@ -8,7 +8,8 @@ import {
 } from 'motion/react';
 import { ScrollVelocity } from '@/components/ui/scroll-velocity';
 import type { ThemeTokens } from '../data/themes';
-import type { PortfolioProfile } from '../types/portfolio';
+import { ThemeId, type PortfolioProfile } from '../types/portfolio';
+import { SantaHatAccent } from './ChristmasAtmosphere';
 
 export interface HeroGallerySlide {
   id: string;
@@ -20,21 +21,21 @@ export interface HeroGallerySlide {
 export const HERO_GALLERY_SLIDES: HeroGallerySlide[] = [
   {
     id: 'hat-birb',
-    title: 'Coco in Straw Hat',
+    title: 'Mico in Straw Hat',
     src: '/assets/aistudio/20260414_160438_1__57b99e71.jpg',
     objectPosition: 'object-[50%_25%]',
   },
   {
-    id: 'balcony-birb',
-    title: 'Coco on Balcony Perch',
-    src: '/assets/aistudio/20250921_090634_15462edc.jpg',
-    objectPosition: 'object-bottom',
+    id: 'coco-studio-crest',
+    title: 'Coco Slate-Blue Portrait',
+    src: '/assets/aistudio/20261222_120623_e0d3566c.jpg',
+    objectPosition: 'object-[50%_26%]',
   },
   {
-    id: 'pearl-birb',
-    title: 'Mico & Coco Perch',
-    src: '/assets/aistudio/20261129_110359_819d5c30.jpg',
-    objectPosition: 'object-[50%_35%]',
+    id: 'mico-midnight-portrait',
+    title: 'Mico Midnight Studio',
+    src: '/assets/aistudio/20261224_112644_7844ea60.jpg',
+    objectPosition: 'object-[50%_28%]',
   },
   {
     id: 'blue-tilt',
@@ -43,10 +44,10 @@ export const HERO_GALLERY_SLIDES: HeroGallerySlide[] = [
     objectPosition: 'object-[50%_42%]',
   },
   {
-    id: 'cheeky-grin',
-    title: 'Cheeky Cage Grin',
-    src: '/assets/aistudio/20260426_090142_1__db8ff453.jpg',
-    objectPosition: 'object-[50%_32%]',
+    id: 'coco-cilantro-crunch',
+    title: 'Coco Cilantro Crunch',
+    src: '/assets/aistudio/20261222_122739_4fbd22bc.jpg',
+    objectPosition: 'object-[50%_30%]',
   },
   {
     id: 'hand-scritches',
@@ -233,6 +234,7 @@ export function CocoScrollHero({
                   src={slide.src}
                   alt={slide.title}
                   loading="eager"
+                  decoding="async"
                   className={`h-full w-full object-cover ${slide.objectPosition || 'object-center'}`}
                 />
               </div>
@@ -256,6 +258,7 @@ export function CocoScrollHero({
                   src={slide.src}
                   alt={slide.title}
                   loading="eager"
+                  decoding="async"
                   className={`h-full w-full object-cover ${slide.objectPosition || 'object-center'}`}
                 />
               </div>
@@ -269,9 +272,14 @@ export function CocoScrollHero({
         aria-hidden="true"
         className="pointer-events-none absolute inset-0"
         style={{
-          background: darkMode
-            ? 'radial-gradient(ellipse 88% 68% at 50% 52%, rgba(9, 13, 8, 0.94) 0%, rgba(9, 13, 8, 0.74) 50%, rgba(9, 13, 8, 0.9) 100%)'
-            : 'radial-gradient(ellipse 88% 68% at 50% 52%, rgba(250, 250, 247, 0.95) 0%, rgba(250, 250, 247, 0.76) 50%, rgba(250, 250, 247, 0.9) 100%)',
+          background:
+            theme.id === ThemeId.Christmas
+              ? darkMode
+                ? 'radial-gradient(ellipse 88% 68% at 50% 52%, rgba(10, 22, 16, 0.94) 0%, rgba(10, 22, 16, 0.72) 50%, rgba(10, 22, 16, 0.9) 100%)'
+                : 'radial-gradient(ellipse 88% 68% at 50% 52%, rgba(245, 248, 245, 0.95) 0%, rgba(245, 248, 245, 0.74) 50%, rgba(245, 248, 245, 0.9) 100%)'
+              : darkMode
+                ? 'radial-gradient(ellipse 88% 68% at 50% 52%, rgba(9, 13, 8, 0.94) 0%, rgba(9, 13, 8, 0.74) 50%, rgba(9, 13, 8, 0.9) 100%)'
+                : 'radial-gradient(ellipse 88% 68% at 50% 52%, rgba(250, 250, 247, 0.95) 0%, rgba(250, 250, 247, 0.76) 50%, rgba(250, 250, 247, 0.9) 100%)',
         }}
       />
 
@@ -292,26 +300,25 @@ export function CocoScrollHero({
           className="flex w-full flex-col items-center text-center will-change-transform"
           style={{ transformStyle: 'preserve-3d' }}
         >
-          <div className="relative">
+          <div className="relative group coco-avatar-float cursor-pointer">
             {/* Circular Accent Glow */}
             <div
               ref={glowDepthRef}
-              className="absolute -inset-4 sm:-inset-5 rounded-full opacity-70 blur-3xl transition-opacity duration-500 dark:opacity-90 will-change-transform"
+              className="absolute -inset-4 sm:-inset-5 rounded-full opacity-70 blur-3xl transition-all duration-500 group-hover:opacity-95 group-hover:scale-105 dark:opacity-90 will-change-transform"
               style={{ backgroundColor: theme.accentHex }}
               aria-hidden="true"
             />
             <div
               ref={avatarDepthRef}
-              className={`relative h-[184px] w-[184px] sm:h-[248px] sm:w-[248px] overflow-hidden rounded-full border-2 will-change-transform ${palette.surfaceSubtle} ${palette.border}`}
-              style={{
-                boxShadow: `0 0 60px -6px ${theme.accentHex}AA`,
-              }}
+              className={`coco-avatar-frame relative h-[184px] w-[184px] sm:h-[248px] sm:w-[248px] overflow-hidden rounded-full border-2 will-change-transform ${palette.surfaceSubtle} ${palette.border}`}
             >
               <img
                 src={profile.avatarUrl || '/src/assets/images/coco_youtube_pfp.jpg'}
                 alt={`${profile.name} centered portrait`}
+                fetchPriority="high"
+                decoding="async"
                 referrerPolicy="no-referrer"
-                className="h-full w-full object-cover"
+                className="coco-avatar-img h-full w-full object-cover"
               />
               {/* Subtle cursor-tracked sheen */}
               <div
@@ -320,6 +327,9 @@ export function CocoScrollHero({
                 className="pointer-events-none absolute inset-0 rounded-full"
               />
             </div>
+            {theme.id === ThemeId.Christmas && (
+              <SantaHatAccent className="absolute -top-9 left-4 z-20 h-16 w-20 -rotate-12 sm:-top-12 sm:left-6 sm:h-20 sm:w-28" />
+            )}
           </div>
 
           <h2

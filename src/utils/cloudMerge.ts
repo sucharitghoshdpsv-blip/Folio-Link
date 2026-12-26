@@ -3,10 +3,16 @@ import type {
   DailyMetricPoint,
   DeviceViewport,
   GalleryPhoto,
+  LiveSocialPlatformMetric,
   PortfolioState,
   PublicPortfolioPayload,
   SubscriberEntry,
 } from '../types/portfolio';
+
+export interface StudioAuthHashPair {
+  passcodeHash: string;
+  salt: string;
+}
 
 export interface CloudPrivateAnalyticsData {
   totalViews?: number;
@@ -17,6 +23,7 @@ export interface CloudPrivateAnalyticsData {
   dailyHistory?: DailyMetricPoint[];
   connectedSocialIds?: string[];
   completedChecklistIds?: string[];
+  studioAuth?: StudioAuthHashPair;
 }
 
 export interface CloudPublicPayload {
@@ -33,8 +40,52 @@ export interface CloudOwnerBootstrapPayload {
 }
 
 /**
+ * Combines per-platform social follower metrics without allowing stale cached snapshots
+ * or transient scrape failures ('unavailable' / 'login_required') to overwrite newer live counts.
+ */
+export function mergeFresherSocialPlatforms(
+  baseList: LiveSocialPlatformMetric[] = [],
+  incomingList: LiveSocialPlatformMetric[] = [],
+): LiveSocialPlatformMetric[] {
+  const orderedKeys: string[] = [];
+  const byKey = new Map<string, LiveSocialPlatformMetric>();
+
+  const pickPreferred = (
+    current: LiveSocialPlatformMetric | undefined,
+    candidate: LiveSocialPlatformMetric,
+  ): LiveSocialPlatformMetric => {
+    if (!current) return candidate;
+    const currentIsLive = current.status === 'live' && current.followers !== null;
+    const candidateIsLive = candidate.status === 'live' && candidate.followers !== null;
+    if (currentIsLive && !candidateIsLive) return current;
+    if (candidateIsLive && !currentIsLive) return candidate;
+
+    const currentMs = Date.parse(current.fetchedAt || '');
+    const candidateMs = Date.parse(candidate.fetchedAt || '');
+    if (Number.isFinite(candidateMs) && (!Number.isFinite(currentMs) || candidateMs > currentMs)) {
+      return candidate;
+    }
+    return current;
+  };
+
+  for (const item of [...baseList, ...incomingList]) {
+    if (!item || typeof item !== 'object') continue;
+    const key = String(item.id || item.platform || '').toLowerCase();
+    if (!key) continue;
+    if (!byKey.has(key)) {
+      orderedKeys.push(key);
+    }
+    byKey.set(key, pickPreferred(byKey.get(key), item));
+  }
+
+  return orderedKeys
+    .map((key) => byKey.get(key))
+    .filter((item): item is LiveSocialPlatformMetric => Boolean(item));
+}
+
+/**
  * Merges public Cloud Firestore hub data and visible gallery photos into local state,
- * preserving local-only security passcodes and existing click counters.
+ * syncing cloud visitor security passcodes/locks when present and preserving existing click counters.
  */
 export function mergePublicCloudIntoPortfolio(
   localState: PortfolioState,
@@ -48,23 +99,40 @@ export function mergePublicCloudIntoPortfolio(
     localState.socials.map((s) => [s.id, s.clicks ?? 0]),
   );
 
-  const nextLinks = hub?.links?.length
+  const nextLinks = Array.isArray(hub?.links)
     ? hub.links.map((l) => ({
         ...l,
         clicks: existingLinkClicks.get(l.id) ?? 0,
       }))
     : localState.links;
 
-  const nextSocials = hub?.socials?.length
+  const nextSocials = Array.isArray(hub?.socials)
     ? hub.socials.map((s) => ({
         ...s,
         clicks: existingSocialClicks.get(s.id) ?? 0,
       }))
     : localState.socials;
 
-  const nextGalleryPhotos = cloud.galleryPhotos?.length
+  const nextGalleryPhotos = Array.isArray(cloud.galleryPhotos)
     ? cloud.galleryPhotos
     : localState.galleryPhotos;
+
+  const mergedPublicSocialStats = Array.isArray(hub?.publicSocialStats)
+    ? mergeFresherSocialPlatforms(localState.publicSocialStats, hub.publicSocialStats)
+    : localState.publicSocialStats;
+
+  const nextInsightsConfig = localState.insightsConfig?.liveSocialMetrics
+    ? {
+        ...localState.insightsConfig,
+        liveSocialMetrics: {
+          ...localState.insightsConfig.liveSocialMetrics,
+          platforms: mergeFresherSocialPlatforms(
+            localState.insightsConfig.liveSocialMetrics.platforms,
+            mergedPublicSocialStats,
+          ),
+        },
+      }
+    : localState.insightsConfig;
 
   return {
     ...localState,
@@ -80,13 +148,13 @@ export function mergePublicCloudIntoPortfolio(
               : localState.qrColorStyle,
           profile: hub.profile ?? localState.profile,
           customDomain: hub.customDomain ?? localState.customDomain,
+          security: hub.security ?? localState.security,
           seo: hub.seo ?? localState.seo,
           youtubeSync: hub.youtubeSync ?? localState.youtubeSync,
-          publicSocialStats: hub.publicSocialStats?.length
-            ? hub.publicSocialStats
-            : localState.publicSocialStats,
+          publicSocialStats: mergedPublicSocialStats,
         }
       : {}),
+    ...(nextInsightsConfig ? { insightsConfig: nextInsightsConfig } : {}),
     links: nextLinks,
     socials: nextSocials,
     galleryPhotos: nextGalleryPhotos,
@@ -188,6 +256,19 @@ export function mergeOwnerCloudIntoPortfolio(
   const nextInsightsConfig = localState.insightsConfig
     ? {
         ...localState.insightsConfig,
+        ...(localState.insightsConfig.liveSocialMetrics || withPublic.publicSocialStats?.length
+          ? {
+              liveSocialMetrics: {
+                lastFetchedAt:
+                  localState.insightsConfig.liveSocialMetrics?.lastFetchedAt ?? null,
+                posts: localState.insightsConfig.liveSocialMetrics?.posts ?? [],
+                platforms: mergeFresherSocialPlatforms(
+                  localState.insightsConfig.liveSocialMetrics?.platforms,
+                  withPublic.publicSocialStats,
+                ),
+              },
+            }
+          : {}),
         connectedSocialIds: Array.from(
           new Set([
             ...(priv?.connectedSocialIds ?? []),

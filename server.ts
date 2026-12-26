@@ -6,7 +6,6 @@ import path from 'node:path';
 import express from 'express';
 import { GoogleGenAI } from '@google/genai';
 import nodemailer from 'nodemailer';
-import { createServer as createViteServer } from 'vite';
 import { SEED_PORTFOLIO_STATE } from './src/data/seedPortfolio.ts';
 import {
   DeviceViewport,
@@ -78,6 +77,24 @@ import {
   validateGalleryPhotoInput,
   validateWeeklyDigestScheduleInput,
 } from './src/utils/galleryAndDigest.ts';
+import { verifyFirebaseOwnerIdToken } from './src/utils/firebaseIdToken.ts';
+import { mergeFresherSocialPlatforms } from './src/utils/cloudMerge.ts';
+import {
+  BackgroundJobQueue,
+  CacheStore,
+  CircuitBreaker,
+  createCompressionMiddleware,
+  createIdempotencyMiddleware,
+  createRotatingBackup,
+  fetchWithTimeout,
+  hashPasswordArgon2id,
+  isArgon2Hash,
+  LatencyTracker,
+  logEvent,
+  paginateArray,
+  parseOrCreateTraceContext,
+  verifyStoredPassword,
+} from './src/utils/serverOps.ts';
 
 interface StoredDatabase {
   portfolio: PortfolioState;
@@ -104,8 +121,24 @@ interface StoredDatabase {
 
 const PORT = 3000;
 const DATA_DIR = path.resolve(process.cwd(), '.data');
+const BACKUPS_DIR = path.resolve(DATA_DIR, 'backups');
 const STORE_PATH = path.resolve(DATA_DIR, 'portfolio-store.json');
 const GALLERY_UPLOADS_DIR = path.resolve(DATA_DIR, 'gallery-uploads');
+const OWNER_COOKIE_NAME = 'coco_owner_session';
+let lastBackupAt = 0;
+const OWNER_GOOGLE_EMAIL = 'sucharitghoshdpsv@gmail.com';
+const FIREBASE_PROJECT_ID = (() => {
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { projectId?: string };
+      if (typeof parsed.projectId === 'string') return parsed.projectId.trim();
+    }
+  } catch {
+    // Ignore malformed optional config
+  }
+  return '';
+})();
 
 // Session signing secret: process.env.SESSION_SECRET or ephemeral random key
 const SESSION_SECRET =
@@ -116,11 +149,47 @@ function hashPasscodeScrypt(passcode: string, salt: string): string {
   return crypto.scryptSync(passcode, salt, 64).toString('hex');
 }
 
-function timingSafeHexEqual(hexA: string, hexB: string): boolean {
-  const bufA = Buffer.from(hexA, 'hex');
-  const bufB = Buffer.from(hexB, 'hex');
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
+function parseCookieHeader(header: string | undefined, name: string): string | undefined {
+  if (!header) return undefined;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim();
+    if (k === name) {
+      return decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return undefined;
+}
+
+function setOwnerSessionCookie(res: express.Response, token: string): void {
+  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+  res.setHeader(
+    'Set-Cookie',
+    `${OWNER_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`,
+  );
+}
+
+function clearOwnerSessionCookie(res: express.Response): void {
+  res.setHeader(
+    'Set-Cookie',
+    `${OWNER_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`,
+  );
+}
+
+function isSameOriginForCookieMutation(req: express.Request): boolean {
+  const origin = req.get('origin');
+  const expectedHost = String(req.get('x-forwarded-host') || req.get('host') || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (!origin) return req.get('x-requested-with') === 'XMLHttpRequest';
+  try {
+    const parsed = new URL(origin);
+    return parsed.host.toLowerCase() === expectedHost;
+  } catch {
+    return false;
+  }
 }
 
 function loadDatabase(): StoredDatabase {
@@ -262,6 +331,18 @@ function saveDatabase(db: StoredDatabase): void {
     throw new Error('Invalid store path');
   }
   fs.writeFileSync(resolved, JSON.stringify(db, null, 2), 'utf8');
+  try {
+    const backupResult = createRotatingBackup(resolved, BACKUPS_DIR, {
+      maxBackups: 7,
+      minIntervalMs: 60 * 60 * 1000,
+      lastBackupAt,
+    });
+    if (backupResult.created) {
+      lastBackupAt = backupResult.timestamp;
+    }
+  } catch {
+    // Non-fatal: primary store write already succeeded
+  }
 }
 
 function signOwnerToken(): string {
@@ -588,16 +669,24 @@ async function startServer() {
 
       try {
         const [rssRes, videosRes] = await Promise.allSettled([
-          fetch(`https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`, {
-            signal: controller.signal,
-            redirect: 'manual',
-            headers: ytHeaders,
-          }),
-          fetch(`${COCO_YOUTUBE_HANDLE_URL}/videos`, {
-            signal: controller.signal,
-            redirect: 'manual',
-            headers: ytHeaders,
-          }),
+          fetchWithTimeout(
+            `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`,
+            {
+              signal: controller.signal,
+              redirect: 'manual',
+              headers: ytHeaders,
+            },
+            7500,
+          ),
+          fetchWithTimeout(
+            `${COCO_YOUTUBE_HANDLE_URL}/videos`,
+            {
+              signal: controller.signal,
+              redirect: 'manual',
+              headers: ytHeaders,
+            },
+            7500,
+          ),
         ]);
 
         let rssEntries: ParsedYoutubeItem[] = [];
@@ -616,9 +705,10 @@ async function startServer() {
           const topVideoId = videoIds.find((id) => SAFE_YOUTUBE_VIDEO_ID_RE.test(id));
           if (topVideoId) {
             try {
-              const oembedRes = await fetch(
+              const oembedRes = await fetchWithTimeout(
                 `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${topVideoId}`)}&format=json`,
                 { signal: controller.signal, redirect: 'manual' },
+                6000,
               );
               if (oembedRes.ok) {
                 const oembedData = (await oembedRes.json()) as {
@@ -686,6 +776,9 @@ async function startServer() {
     return syncInFlight;
   }
 
+  const SOCIAL_METRICS_CACHE_MS = 60 * 1000;
+  let lastAnonSocialForceAt = 0;
+
   async function syncLiveSocialMetrics(force = false): Promise<LiveSocialMetricsSnapshot> {
     const existing = db.portfolio.insightsConfig?.liveSocialMetrics;
     const cachedIg = existing?.platforms?.find((p) => p.id === 'instagram');
@@ -699,11 +792,12 @@ async function startServer() {
         (p) => p.id !== 'instagram' && p.status === 'unavailable',
       ),
     );
+    const lastFetchedMs = Date.parse(existing?.lastFetchedAt || '');
     const isFresh =
       !hasMissingPublicSite &&
       !hasStaleInstagramOverride &&
-      existing?.lastFetchedAt &&
-      Date.now() - Date.parse(existing.lastFetchedAt) < 15 * 60 * 1000;
+      Number.isFinite(lastFetchedMs) &&
+      Date.now() - lastFetchedMs < SOCIAL_METRICS_CACHE_MS;
     if (!force && existing && isFresh && existing.platforms.length > 0) {
       return existing;
     }
@@ -820,49 +914,110 @@ async function startServer() {
           igRes.status === 'fulfilled' ? parseInstagramProfileHtml(igRes.value) : null;
       }
 
+      const prevYt = existing?.platforms?.find((p) => p.id === 'youtube');
+      const prevTh = existing?.platforms?.find((p) => p.id === 'threads');
+      const prevFb = existing?.platforms?.find((p) => p.id === 'facebook');
+
+      const ytLiveNow = ytStats !== null && ytStats.subscribers !== null;
+      const ytMetric: LiveSocialPlatformMetric = ytLiveNow
+        ? {
+            id: 'youtube',
+            platform: 'youtube',
+            label: 'YouTube',
+            handle: ytAcc?.handle || '@Coco_the_birb',
+            profileUrl: ytAcc?.url || COCO_YOUTUBE_HANDLE_URL,
+            followers: ytStats.subscribers,
+            followersText: ytStats.subscribersText || undefined,
+            secondaryStatLabel: ytStats.secondaryStatLabel || undefined,
+            status: 'live',
+            statusNote: 'Live from YouTube',
+            fetchedAt: nowIso,
+          }
+        : prevYt?.status === 'live'
+          ? prevYt
+          : {
+              id: 'youtube',
+              platform: 'youtube',
+              label: 'YouTube',
+              handle: ytAcc?.handle || '@Coco_the_birb',
+              profileUrl: ytAcc?.url || COCO_YOUTUBE_HANDLE_URL,
+              followers: null,
+              status: 'unavailable',
+              statusNote: 'Could not reach YouTube right now',
+              fetchedAt: nowIso,
+            };
+
+      const thMetric: LiveSocialPlatformMetric =
+        thStats?.status === 'live'
+          ? {
+              id: 'threads',
+              platform: 'threads',
+              label: 'Threads',
+              handle: thAcc?.handle || '@its_cocothebirb',
+              profileUrl: thUrl,
+              followers: thStats.followers,
+              followersText: thStats.followersText,
+              secondaryStatLabel: thStats.secondaryStatLabel,
+              status: 'live',
+              statusNote: thStats.statusNote ?? 'Live from Threads',
+              fetchedAt: nowIso,
+            }
+          : prevTh?.status === 'live' && (!thStats || thStats.status === 'unavailable')
+            ? prevTh
+            : {
+                id: 'threads',
+                platform: 'threads',
+                label: 'Threads',
+                handle: thAcc?.handle || '@its_cocothebirb',
+                profileUrl: thUrl,
+                followers: thStats?.followers ?? null,
+                followersText: thStats?.followersText,
+                secondaryStatLabel: thStats?.secondaryStatLabel,
+                status: thStats?.status ?? 'unavailable',
+                statusNote: thStats?.statusNote ?? 'Could not reach Threads right now',
+                fetchedAt: nowIso,
+              };
+
+      const fbMetric: LiveSocialPlatformMetric =
+        fbStats?.status === 'live'
+          ? {
+              id: 'facebook',
+              platform: 'facebook',
+              label: 'Facebook',
+              handle: fbAcc?.handle || 'Coco the Birb',
+              profileUrl: fbUrl,
+              followers: fbStats.followers,
+              followersText: fbStats.followersText,
+              secondaryStatLabel: fbStats.secondaryStatLabel,
+              status: 'live',
+              statusNote: fbStats.statusNote ?? 'Live from Facebook',
+              fetchedAt: nowIso,
+            }
+          : prevFb?.status === 'live' && (!fbStats || fbStats.status === 'unavailable')
+            ? prevFb
+            : {
+                id: 'facebook',
+                platform: 'facebook',
+                label: 'Facebook',
+                handle: fbAcc?.handle || 'Coco the Birb',
+                profileUrl: fbUrl,
+                followers: fbStats?.followers ?? null,
+                followersText: fbStats?.followersText,
+                secondaryStatLabel: fbStats?.secondaryStatLabel,
+                status: fbStats?.status ?? 'unavailable',
+                statusNote: fbStats?.statusNote ?? 'Could not reach Facebook right now',
+                fetchedAt: nowIso,
+              };
+
+      const igFetchedAt =
+        !igToken && db.instagramManualOverride
+          ? db.instagramManualOverride.updatedAt || nowIso
+          : nowIso;
+
       const platforms: LiveSocialPlatformMetric[] = [
-        {
-          id: 'youtube',
-          platform: 'youtube',
-          label: 'YouTube',
-          handle: ytAcc?.handle || '@Coco_the_birb',
-          profileUrl: ytAcc?.url || COCO_YOUTUBE_HANDLE_URL,
-          followers: ytStats?.subscribers ?? null,
-          followersText: ytStats?.subscribersText || undefined,
-          secondaryStatLabel: ytStats?.secondaryStatLabel || undefined,
-          status: ytStats?.subscribers !== null && ytStats !== null ? 'live' : 'unavailable',
-          statusNote:
-            ytStats?.subscribers !== null && ytStats !== null
-              ? 'Live from YouTube'
-              : 'Could not reach YouTube right now',
-          fetchedAt: nowIso,
-        },
-        {
-          id: 'threads',
-          platform: 'threads',
-          label: 'Threads',
-          handle: thAcc?.handle || '@its_cocothebirb',
-          profileUrl: thUrl,
-          followers: thStats?.followers ?? null,
-          followersText: thStats?.followersText,
-          secondaryStatLabel: thStats?.secondaryStatLabel,
-          status: thStats?.status ?? 'unavailable',
-          statusNote: thStats?.statusNote ?? 'Could not reach Threads right now',
-          fetchedAt: nowIso,
-        },
-        {
-          id: 'facebook',
-          platform: 'facebook',
-          label: 'Facebook',
-          handle: fbAcc?.handle || 'Coco the Birb',
-          profileUrl: fbUrl,
-          followers: fbStats?.followers ?? null,
-          followersText: fbStats?.followersText,
-          secondaryStatLabel: fbStats?.secondaryStatLabel,
-          status: fbStats?.status ?? 'unavailable',
-          statusNote: fbStats?.statusNote ?? 'Could not reach Facebook right now',
-          fetchedAt: nowIso,
-        },
+        ytMetric,
+        thMetric,
+        fbMetric,
         {
           id: 'instagram',
           platform: 'instagram',
@@ -880,7 +1035,7 @@ async function startServer() {
           statusNote:
             igStats?.statusNote ??
             'Instagram requires login or Graph API connection to read live follower metrics',
-          fetchedAt: nowIso,
+          fetchedAt: igFetchedAt,
         },
       ];
 
@@ -955,14 +1110,53 @@ async function startServer() {
     return socialSyncInFlight;
   }
 
-  // Trigger initial background live sync so real social counts are ready
-  void syncLiveSocialMetrics(false).catch(() => {});
+  const responseCache = new CacheStore(200);
+  const jobQueue = new BackgroundJobQueue(2, 40);
+  const latencyTracker = new LatencyTracker(1000);
+  const youtubeBreaker = new CircuitBreaker('youtube-feed', 3, 45_000);
+  const socialBreaker = new CircuitBreaker('social-sync', 3, 45_000);
+  const idempotencyGuard = createIdempotencyMiddleware(24 * 60 * 60 * 1000, 500);
+
+  // Trigger initial background live sync via job queue so real social counts are ready
+  jobQueue.enqueue(
+    'initial-social-sync',
+    async () => {
+      await socialBreaker.execute(() => syncLiveSocialMetrics(false));
+      responseCache.invalidate('public:', true);
+    },
+    { dedupeKey: 'social-sync', maxRetries: 1 },
+  );
 
   const app = express();
   app.disable('x-powered-by');
-  app.use((_req, res, next) => {
+  app.use(createCompressionMiddleware(1024));
+  app.use((req, res, next) => {
+    const startNs = process.hrtime.bigint();
+    const requestId = crypto.randomUUID();
+    const trace = parseOrCreateTraceContext(req.get('traceparent'));
+    res.setHeader('X-Request-Id', requestId);
+    res.setHeader('traceparent', trace.traceparent);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    res.on('finish', () => {
+      const durationMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+      const routePath = req.path.startsWith('/api/')
+        ? req.path.replace(/\/[a-f0-9-]{8,64}/gi, '/:id')
+        : 'static';
+      if (req.path.startsWith('/api/')) {
+        latencyTracker.record(`${req.method} ${routePath}`, durationMs, res.statusCode);
+        logEvent(res.statusCode >= 500 ? 'error' : 'info', 'http_request', {
+          requestId,
+          traceId: trace.traceId,
+          spanId: trace.spanId,
+          method: req.method,
+          path: routePath,
+          status: res.statusCode,
+          durationMs: Math.round(durationMs * 100) / 100,
+        });
+      }
+    });
     next();
   });
   app.use(express.json({ limit: '1mb' }));
@@ -971,8 +1165,11 @@ async function startServer() {
   const checkSubscribeRateLimit = createSlidingRateLimiter(30, 10 * 60 * 1000);
   const checkCollabRateLimit = createSlidingRateLimiter(12, 10 * 60 * 1000);
   const checkGalleryLikeRateLimit = createSlidingRateLimiter(60, 5 * 60 * 1000);
+  const checkYoutubeRefreshRateLimit = createSlidingRateLimiter(12, 5 * 60 * 1000);
+  const checkAnalyticsEventRateLimit = createSlidingRateLimiter(120, 5 * 60 * 1000);
 
   let weeklyDigestInFlight = false;
+  let lastAnonYoutubeRefreshAt = 0;
 
   function ensureWeeklyDigestConfig(): WeeklyDigestConfig {
     if (!db.weeklyDigest) {
@@ -990,8 +1187,17 @@ async function startServer() {
 
   function resolveHubBaseUrl(req?: express.Request): string {
     const envUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
-    if (envUrl && /^https?:\/\//i.test(envUrl)) return envUrl;
-    if (req) return `${req.protocol}://${req.get('host')}`.replace(/\/+$/, '');
+    if (envUrl && /^https?:\/\/[a-zA-Z0-9.-]+(:\d{1,5})?(\/.*)?$/i.test(envUrl)) {
+      return envUrl;
+    }
+    if (req) {
+      const rawHost = String(req.get('host') || '').trim();
+      if (/^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(rawHost)) {
+        const isLocal = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(rawHost);
+        const proto = req.protocol === 'https' ? 'https' : isLocal ? 'http' : 'https';
+        return `${proto}://${rawHost}`;
+      }
+    }
     return `http://localhost:${PORT}`;
   }
 
@@ -1179,10 +1385,13 @@ async function startServer() {
         senderName,
       });
 
+      const safeSenderName =
+        senderName.replace(/["<>\r\n\0]/g, '').trim().slice(0, 80) || 'Coco the Birb';
+
       try {
         if (delivery.provider === 'gmail' && gmailTransporter) {
           await gmailTransporter.sendMail({
-            from: `"${senderName.replace(/["\r\n]/g, '')}" <${delivery.gmailUser}>`,
+            from: `"${safeSenderName}" <${delivery.gmailUser}>`,
             to: email,
             subject: params.draft.subject,
             text,
@@ -1190,22 +1399,26 @@ async function startServer() {
           });
           sentCount += 1;
         } else {
-          const resp = await fetch('https://api.resend.com/emails', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${delivery.resendApiKey}`,
-              'Content-Type': 'application/json',
+          const resp = await fetchWithTimeout(
+            'https://api.resend.com/emails',
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${delivery.resendApiKey}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                from: delivery.resendFromEmail.includes('<')
+                  ? delivery.resendFromEmail
+                  : `${safeSenderName} <${delivery.resendFromEmail}>`,
+                to: [email],
+                subject: params.draft.subject,
+                text,
+                html,
+              }),
             },
-            body: JSON.stringify({
-              from: delivery.resendFromEmail.includes('<')
-                ? delivery.resendFromEmail
-                : `${senderName} <${delivery.resendFromEmail}>`,
-              to: [email],
-              subject: params.draft.subject,
-              text,
-              html,
-            }),
-          });
+            10_000,
+          );
           if (resp.ok) {
             sentCount += 1;
           } else {
@@ -1318,18 +1531,99 @@ async function startServer() {
     void runScheduledWeeklyDigestCheck();
   }, 15 * 60 * 1000).unref?.();
 
+  const resolveRequestOwnerToken = (
+    req: express.Request,
+  ): { token?: string; viaCookie: boolean } => {
+    const bearer = extractBearerToken(req);
+    if (bearer) return { token: bearer, viaCookie: false };
+    const cookieTok = parseCookieHeader(req.headers.cookie, OWNER_COOKIE_NAME);
+    if (cookieTok) return { token: cookieTok, viaCookie: true };
+    return { token: undefined, viaCookie: false };
+  };
+
   const requireOwner: express.RequestHandler = (req, res, next) => {
-    const token = extractBearerToken(req);
+    const { token, viaCookie } = resolveRequestOwnerToken(req);
     if (!verifyOwnerToken(token)) {
       res.status(401).json({ error: 'Owner authentication required.' });
+      return;
+    }
+    if (
+      viaCookie &&
+      ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) &&
+      !isSameOriginForCookieMutation(req)
+    ) {
+      res.status(403).json({ error: 'Cross-origin cookie request rejected.' });
       return;
     }
     next();
   };
 
+  // Load-balancer readiness & liveness probe (no sensitive internals)
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      status: 'ok',
+      uptimeSeconds: Math.floor(process.uptime()),
+      queueDepth: jobQueue.getDepth(),
+    });
+  });
+
+  // Owner-only operational telemetry (p95 latency, cache stats, circuit breakers, job queue, backups)
+  app.get('/api/owner/ops/status', requireOwner, (_req, res) => {
+    const backupFiles = fs.existsSync(BACKUPS_DIR)
+      ? fs
+          .readdirSync(BACKUPS_DIR)
+          .filter((f) => /^portfolio-backup-[0-9TZ-]+\.json$/.test(f))
+          .sort()
+          .reverse()
+      : [];
+    res.json({
+      cache: responseCache.stats(),
+      latency: latencyTracker.summary(),
+      circuitBreakers: [youtubeBreaker.snapshot(), socialBreaker.snapshot()],
+      jobQueue: jobQueue.snapshot(),
+      backups: {
+        count: backupFiles.length,
+        latestFile: backupFiles[0] ?? null,
+        lastBackupAt: lastBackupAt ? new Date(lastBackupAt).toISOString() : null,
+      },
+      passwordAlgorithm: isArgon2Hash(db.ownerAuth.passcodeHash)
+        ? 'argon2id'
+        : db.ownerAuth.passcodeHash
+          ? 'scrypt'
+          : 'unclaimed',
+    });
+  });
+
+  // Owner-only manual backup snapshot trigger
+  app.post('/api/owner/backup', requireOwner, (_req, res) => {
+    try {
+      saveDatabase(db);
+      const result = createRotatingBackup(STORE_PATH, BACKUPS_DIR, {
+        maxBackups: 7,
+        minIntervalMs: 0,
+        lastBackupAt: 0,
+      });
+      if (result.created) {
+        lastBackupAt = result.timestamp;
+      }
+      res.json({
+        ok: result.created,
+        timestamp: result.timestamp ? new Date(result.timestamp).toISOString() : null,
+      });
+    } catch {
+      res.status(500).json({ error: 'Backup snapshot failed.' });
+    }
+  });
+
+  // Owner logout (clears secure HttpOnly cookie)
+  app.post('/api/owner/logout', (_req, res) => {
+    clearOwnerSessionCookie(res);
+    res.json({ ok: true });
+  });
+
   // Owner session status (publicly safe booleans only)
   app.get('/api/owner/session', (req, res) => {
-    const token = extractBearerToken(req);
+    const { token } = resolveRequestOwnerToken(req);
     const envPasscode = (process.env.OWNER_PASSCODE || '').trim();
     res.json({
       authenticated: verifyOwnerToken(token),
@@ -1338,8 +1632,8 @@ async function startServer() {
     });
   });
 
-  // First-run owner passcode claim (only allowed when unset in env and not yet claimed)
-  app.post('/api/owner/claim', (req, res) => {
+  // First-run owner passcode claim (Argon2id hashed; only allowed when unset in env and not yet claimed)
+  app.post('/api/owner/claim', async (req, res) => {
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     if (!checkAuthRateLimit(clientIp)) {
       res.status(429).json({ error: 'Too many attempts. Please wait a few minutes and try again.' });
@@ -1355,18 +1649,19 @@ async function startServer() {
       res.status(400).json({ error: 'Choose an owner password between 4 and 64 characters.' });
       return;
     }
-    const salt = crypto.randomBytes(16).toString('hex');
-    const passcodeHash = hashPasscodeScrypt(passcode, salt);
+    const passcodeHash = await hashPasswordArgon2id(passcode);
     db = {
       ...db,
-      ownerAuth: { passcodeHash, salt },
+      ownerAuth: { passcodeHash, salt: null },
     };
     saveDatabase(db);
-    res.json({ token: signOwnerToken(), claimed: true });
+    const sessionToken = signOwnerToken();
+    setOwnerSessionCookie(res, sessionToken);
+    res.json({ token: sessionToken, claimed: true });
   });
 
-  // Owner sign-in
-  app.post('/api/owner/login', (req, res) => {
+  // Owner sign-in (Argon2id verification with transparent scrypt upgrade)
+  app.post('/api/owner/login', async (req, res) => {
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     if (!checkAuthRateLimit(clientIp)) {
       res.status(429).json({ error: 'Too many sign-in attempts. Please wait a few minutes and try again.' });
@@ -1387,28 +1682,123 @@ async function startServer() {
         res.status(401).json({ error: 'Incorrect owner password.' });
         return;
       }
-      res.json({ token: signOwnerToken() });
+      const sessionToken = signOwnerToken();
+      setOwnerSessionCookie(res, sessionToken);
+      res.json({ token: sessionToken });
       return;
     }
 
-    if (!db.ownerAuth.passcodeHash || !db.ownerAuth.salt) {
+    if (!db.ownerAuth.passcodeHash) {
       res.status(409).json({
         error: 'No owner password claimed yet. Use Claim Owner Studio to set your password.',
       });
       return;
     }
 
-    const candidate = hashPasscodeScrypt(passcode, db.ownerAuth.salt);
-    if (!timingSafeHexEqual(candidate, db.ownerAuth.passcodeHash)) {
+    const check = await verifyStoredPassword(
+      passcode,
+      db.ownerAuth.passcodeHash,
+      db.ownerAuth.salt,
+    );
+    if (!check.valid) {
       res.status(401).json({ error: 'Incorrect owner password.' });
       return;
     }
 
-    res.json({ token: signOwnerToken() });
+    if (check.needsUpgrade) {
+      try {
+        const upgradedHash = await hashPasswordArgon2id(passcode);
+        db = {
+          ...db,
+          ownerAuth: { passcodeHash: upgradedHash, salt: null },
+        };
+        saveDatabase(db);
+      } catch {
+        // Non-fatal: login already verified
+      }
+    }
+
+    const sessionToken = signOwnerToken();
+    setOwnerSessionCookie(res, sessionToken);
+    res.json({ token: sessionToken });
   });
 
-  // Update owner password (Owner-only)
-  app.post('/api/owner/password', requireOwner, (req, res) => {
+  // Exchange a verified Google Firebase ID token (sucharitghoshdpsv@gmail.com) for an owner server session token
+  app.post('/api/owner/google-session', async (req, res) => {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    if (!checkAuthRateLimit(clientIp)) {
+      res.status(429).json({ error: 'Too many authentication attempts. Please wait a moment.' });
+      return;
+    }
+
+    const idToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
+    if (!idToken || !FIREBASE_PROJECT_ID) {
+      res.status(401).json({ error: 'Google ID token verification unavailable.' });
+      return;
+    }
+
+    let verified = null;
+    try {
+      verified = await verifyFirebaseOwnerIdToken(
+        idToken,
+        FIREBASE_PROJECT_ID,
+        OWNER_GOOGLE_EMAIL,
+      );
+    } catch {
+      res.status(503).json({ error: 'Could not verify Google sign-in right now.' });
+      return;
+    }
+
+    if (!verified) {
+      res.status(401).json({ error: 'Verified owner Google account required.' });
+      return;
+    }
+
+    const envPasscode = (process.env.OWNER_PASSCODE || '').trim();
+    const rawStudioAuth = req.body?.studioAuth;
+    if (
+      !envPasscode &&
+      rawStudioAuth &&
+      typeof rawStudioAuth === 'object' &&
+      !Array.isArray(rawStudioAuth) &&
+      typeof rawStudioAuth.passcodeHash === 'string' &&
+      /^[a-f0-9]{128}$/i.test(rawStudioAuth.passcodeHash) &&
+      typeof rawStudioAuth.salt === 'string' &&
+      /^[a-f0-9]{32}$/i.test(rawStudioAuth.salt)
+    ) {
+      const nextHash = rawStudioAuth.passcodeHash.toLowerCase();
+      const nextSalt = rawStudioAuth.salt.toLowerCase();
+      if (db.ownerAuth.passcodeHash !== nextHash || db.ownerAuth.salt !== nextSalt) {
+        db = {
+          ...db,
+          ownerAuth: { passcodeHash: nextHash, salt: nextSalt },
+        };
+        saveDatabase(db);
+      }
+    }
+
+    const sessionToken = signOwnerToken();
+    setOwnerSessionCookie(res, sessionToken);
+    res.json({
+      token: sessionToken,
+      email: verified.email,
+      claimed: Boolean(db.ownerAuth.passcodeHash) || Boolean(envPasscode),
+      envConfigured: Boolean(envPasscode),
+      studioAuth:
+        !envPasscode &&
+        db.ownerAuth.passcodeHash &&
+        db.ownerAuth.salt &&
+        !isArgon2Hash(db.ownerAuth.passcodeHash)
+          ? {
+              passcodeHash: db.ownerAuth.passcodeHash,
+              salt: db.ownerAuth.salt,
+            }
+          : undefined,
+    });
+  });
+
+  // Update owner password (Owner-only; Argon2id + scrypt legacy sync pair for cloud rules compatibility)
+  app.post('/api/owner/password', requireOwner, async (req, res) => {
     const envPasscode = (process.env.OWNER_PASSCODE || '').trim();
     if (envPasscode) {
       res.status(400).json({ error: 'Owner password is managed via environment configuration.' });
@@ -1420,41 +1810,167 @@ async function startServer() {
       res.status(400).json({ error: 'Password must be between 4 and 64 characters.' });
       return;
     }
-    const salt = crypto.randomBytes(16).toString('hex');
-    const passcodeHash = hashPasscodeScrypt(nextPasscode, salt);
+    const passcodeHash = await hashPasswordArgon2id(nextPasscode);
+    const legacySalt = crypto.randomBytes(16).toString('hex');
+    const legacyScryptHash = hashPasscodeScrypt(nextPasscode, legacySalt);
     db = {
       ...db,
-      ownerAuth: { passcodeHash, salt },
+      ownerAuth: { passcodeHash, salt: null },
     };
     saveDatabase(db);
-    res.json({ ok: true });
+    res.json({
+      ok: true,
+      studioAuth: { passcodeHash: legacyScryptHash, salt: legacySalt },
+    });
   });
 
-  // Public portfolio payload (ZERO analytics, ZERO click counts, ZERO subscriber emails)
+  // Public paginated links endpoint (with category & search query filtering)
+  app.get('/api/links', (req, res) => {
+    const category = typeof req.query.category === 'string' ? req.query.category.trim().toLowerCase() : 'all';
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase().slice(0, 120) : '';
+    const filtered = db.portfolio.links
+      .filter((l) => l.visible)
+      .filter((l) => {
+        if (category === 'video') return l.category === 'video';
+        if (category === 'social') return l.category === 'social';
+        if (category === 'other') return l.category !== 'video' && l.category !== 'social';
+        return true;
+      })
+      .filter((l) => {
+        if (!q) return true;
+        return (
+          l.title.toLowerCase().includes(q) ||
+          l.subtitle.toLowerCase().includes(q) ||
+          (l.metricLabel || '').toLowerCase().includes(q)
+        );
+      })
+      .map(({ clicks: _c, ...rest }) => rest);
+
+    res.json(paginateArray(filtered, req.query.page, req.query.limit, 12, 100));
+  });
+
+  // Public paginated gallery photos endpoint
+  app.get('/api/gallery', (req, res) => {
+    const bird = typeof req.query.bird === 'string' ? req.query.bird.trim().toLowerCase() : 'all';
+    const visiblePhotos = (db.portfolio.galleryPhotos ?? [])
+      .filter((p) => p.visible)
+      .filter((p) => (bird === 'coco' || bird === 'mico' || bird === 'duo' ? p.birdTag === bird : true));
+    res.json(paginateArray(visiblePhotos, req.query.page, req.query.limit, 12, 60));
+  });
+
+  // Public portfolio payload (cached + ZERO analytics, ZERO click counts, ZERO subscriber emails)
   app.get('/api/portfolio', async (_req, res) => {
     if (
       db.portfolio.youtubeSync?.weeklyAutoSync &&
       isWeeklySyncDue(db.portfolio.youtubeSync?.lastSyncedAt)
     ) {
-      void syncCocoYoutubeFeed(false);
+      jobQueue.enqueue(
+        'youtube-weekly-sync',
+        async () => {
+          await youtubeBreaker.execute(() => syncCocoYoutubeFeed(false));
+          responseCache.invalidate('public:', true);
+        },
+        { dedupeKey: 'youtube-sync', maxRetries: 1 },
+      );
     }
+
+    const cachedPayload = responseCache.get<PublicPortfolioPayload>('public:portfolio');
+    if (cachedPayload) {
+      res.setHeader('X-Cache', 'HIT');
+      res.json(cachedPayload);
+      return;
+    }
+
     const cachedSocials = db.portfolio.insightsConfig?.liveSocialMetrics;
-    if (!cachedSocials || cachedSocials.platforms.length === 0) {
+    const lastFetchedMs = Date.parse(cachedSocials?.lastFetchedAt || '');
+    const socialsStale =
+      !cachedSocials ||
+      cachedSocials.platforms.length === 0 ||
+      !Number.isFinite(lastFetchedMs) ||
+      Date.now() - lastFetchedMs >= SOCIAL_METRICS_CACHE_MS;
+    if (socialsStale) {
       await Promise.race([
-        syncLiveSocialMetrics(false).catch(() => null),
+        socialBreaker.execute(() => syncLiveSocialMetrics(false)).catch(() => null),
         new Promise((resolve) => setTimeout(resolve, 3500)),
       ]);
-    } else {
-      void syncLiveSocialMetrics(false).catch(() => {});
     }
-    res.json(toPublicPayload(db.portfolio));
+    const payload = toPublicPayload(db.portfolio);
+    responseCache.set('public:portfolio', payload, 30_000);
+    res.setHeader('X-Cache', 'MISS');
+    res.json(payload);
   });
 
-  // Refresh recent Shorts + 1 latest weekly video from @Coco_the_birb YouTube channel
+  // Live public social follower metrics endpoint for real-time Bio Hub refreshes
+  app.get('/api/social-stats/live', async (req, res) => {
+    const token = extractBearerToken(req);
+    const isOwnerReq = verifyOwnerToken(token);
+    const wantsForce = req.query.force === '1';
+    let shouldForce = false;
+    if (wantsForce) {
+      if (isOwnerReq || Date.now() - lastAnonSocialForceAt >= 30_000) {
+        shouldForce = true;
+        if (!isOwnerReq) {
+          lastAnonSocialForceAt = Date.now();
+        }
+      }
+    }
+    try {
+      const fallbackSnapshot: LiveSocialMetricsSnapshot =
+        db.portfolio.insightsConfig?.liveSocialMetrics ?? {
+          lastFetchedAt: null,
+          platforms: [],
+          posts: [],
+        };
+      const snapshot = await Promise.race([
+        socialBreaker.execute(
+          () => syncLiveSocialMetrics(shouldForce),
+          () => fallbackSnapshot,
+        ),
+        new Promise<LiveSocialMetricsSnapshot>((resolve) =>
+          setTimeout(() => resolve(fallbackSnapshot), 4500),
+        ),
+      ]);
+      res.json({
+        ok: true,
+        lastFetchedAt: snapshot.lastFetchedAt,
+        platforms: snapshot.platforms,
+      });
+    } catch {
+      const fallback = db.portfolio.insightsConfig?.liveSocialMetrics;
+      res.json({
+        ok: true,
+        lastFetchedAt: fallback?.lastFetchedAt ?? null,
+        platforms: fallback?.platforms ?? [],
+      });
+    }
+  });
+
+  // Refresh recent Shorts + 1 latest weekly video from @Coco_the_birb YouTube channel (rate-limited)
   app.post('/api/youtube/refresh', async (req, res) => {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     const token = extractBearerToken(req);
     const isAuthenticatedOwner = verifyOwnerToken(token);
-    const result = await syncCocoYoutubeFeed(true);
+    if (!isAuthenticatedOwner && !checkYoutubeRefreshRateLimit(clientIp)) {
+      res.status(429).json({ error: 'Too many YouTube refresh requests. Please wait a moment.' });
+      return;
+    }
+
+    const canFetchNow =
+      isAuthenticatedOwner || Date.now() - lastAnonYoutubeRefreshAt >= 60_000;
+    let result = { updated: false, shortsCount: 0, hasVideo: false };
+    if (canFetchNow) {
+      if (!isAuthenticatedOwner) {
+        lastAnonYoutubeRefreshAt = Date.now();
+      }
+      result = await youtubeBreaker.execute(
+        () => syncCocoYoutubeFeed(true),
+        () => ({ updated: false, shortsCount: 0, hasVideo: false }),
+      );
+      if (result.updated) {
+        responseCache.invalidate('public:', true);
+      }
+    }
+
     const links = isAuthenticatedOwner
       ? db.portfolio.links
       : db.portfolio.links.map(({ clicks: _c, ...rest }) => rest);
@@ -1482,7 +1998,10 @@ async function startServer() {
   // Live social media data sync (Owner-only)
   app.post('/api/owner/social-sync', requireOwner, async (_req, res) => {
     try {
-      const liveSocialMetrics = await syncLiveSocialMetrics(true);
+      const liveSocialMetrics = await socialBreaker.execute(() =>
+        syncLiveSocialMetrics(true),
+      );
+      responseCache.invalidate('public:', true);
       res.json({
         ok: true,
         liveSocialMetrics,
@@ -1500,9 +2019,7 @@ async function startServer() {
 
   // Construct Instagram OAuth authorization URL (Owner-only, signed single-use state)
   app.get('/api/auth/instagram/url', requireOwner, (req, res) => {
-    const rawAppUrl =
-      process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
-    const cleanAppUrl = rawAppUrl.replace(/\/+$/, '');
+    const cleanAppUrl = resolveHubBaseUrl(req);
     const redirectUri = `${cleanAppUrl}/auth/instagram/callback`;
     const appId = (
       process.env.INSTAGRAM_APP_ID ||
@@ -1584,9 +2101,7 @@ async function startServer() {
       return;
     }
 
-    const rawAppUrl =
-      process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
-    const cleanAppUrl = rawAppUrl.replace(/\/+$/, '');
+    const cleanAppUrl = resolveHubBaseUrl(req);
     const redirectUri = `${cleanAppUrl}/auth/instagram/callback`;
     const appId = (
       process.env.INSTAGRAM_APP_ID ||
@@ -1769,7 +2284,7 @@ async function startServer() {
 
     const username =
       typeof req.body?.username === 'string' && req.body.username.trim()
-        ? req.body.username.trim().replace(/^@+/, '')
+        ? req.body.username.trim().replace(/^@+/, '').replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 60) || undefined
         : undefined;
 
     db = {
@@ -1841,9 +2356,7 @@ async function startServer() {
       return;
     }
 
-    const rawAppUrl =
-      process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
-    const cleanAppUrl = rawAppUrl.replace(/\/+$/, '');
+    const cleanAppUrl = resolveHubBaseUrl(req);
     const redirectUri = `${cleanAppUrl}/auth/instagram/callback`;
     const sharedRedirectUri =
       'https://ais-pre-ozxat5xzpu55hq26hk7hyd-867490999412.asia-northeast1.run.app/auth/instagram/callback';
@@ -1930,7 +2443,7 @@ async function startServer() {
           : db.portfolio.profile.avatarUrl,
       contactEmail:
         typeof rawProfile.contactEmail === 'string'
-          ? rawProfile.contactEmail.trim().slice(0, 254)
+          ? rawProfile.contactEmail.replace(/[\r\n\0<>]/g, '').trim().slice(0, 254)
           : db.portfolio.profile.contactEmail,
       primaryCtaLabel:
         typeof rawProfile.primaryCtaLabel === 'string'
@@ -1941,6 +2454,27 @@ async function startServer() {
           ? sanitizeHrefUrl(rawProfile.primaryCtaUrl) ?? db.portfolio.profile.primaryCtaUrl
           : db.portfolio.profile.primaryCtaUrl,
     };
+
+    const allowedCategories = new Set([
+      'video',
+      'social',
+      'work',
+      'writing',
+      'open-source',
+      'contact',
+    ]);
+    const allowedSourceTags = new Set(['weekly-video', 'recent-short', 'manual']);
+    const allowedPlatforms = new Set([
+      'youtube',
+      'instagram',
+      'threads',
+      'facebook',
+      'github',
+      'x',
+      'linkedin',
+      'dribbble',
+      'email',
+    ]);
 
     const nextLinks: PortfolioLink[] = Array.isArray(incoming.links)
       ? incoming.links.slice(0, 100).flatMap((item): PortfolioLink[] => {
@@ -1957,20 +2491,28 @@ async function startServer() {
             typeof item.thumbnail === 'string' && item.thumbnail.trim()
               ? sanitizeSafeAssetUrl(item.thumbnail) ?? existingLink?.thumbnail
               : undefined;
+          const cleanCategory =
+            typeof item.category === 'string' && allowedCategories.has(item.category)
+              ? item.category
+              : existingLink?.category ?? 'work';
+          const cleanSourceTag =
+            typeof item.sourceTag === 'string' && allowedSourceTags.has(item.sourceTag)
+              ? item.sourceTag
+              : undefined;
           return [
             {
               id: item.id.slice(0, 120),
               title: item.title.slice(0, 200),
               subtitle: typeof item.subtitle === 'string' ? item.subtitle.slice(0, 400) : '',
               url: safeUrl,
-              category: item.category,
+              category: cleanCategory,
               featured: Boolean(item.featured),
               thumbnail: safeThumb,
               year: typeof item.year === 'string' ? item.year.slice(0, 16) : undefined,
               metricLabel:
                 typeof item.metricLabel === 'string' ? item.metricLabel.slice(0, 100) : undefined,
               isProtected: Boolean(item.isProtected),
-              sourceTag: item.sourceTag,
+              sourceTag: cleanSourceTag,
               clicks:
                 typeof item.clicks === 'number' && Number.isFinite(item.clicks) && item.clicks >= 0
                   ? Math.round(item.clicks)
@@ -1992,10 +2534,14 @@ async function startServer() {
           if (!safeUrl) {
             return [];
           }
+          const cleanPlatform =
+            typeof item.platform === 'string' && allowedPlatforms.has(item.platform)
+              ? item.platform
+              : existingSocial?.platform ?? 'youtube';
           return [
             {
               id: item.id.slice(0, 80),
-              platform: item.platform,
+              platform: cleanPlatform,
               label: item.label.slice(0, 60),
               handle: typeof item.handle === 'string' ? item.handle.slice(0, 100) : '',
               url: safeUrl,
@@ -2062,6 +2608,43 @@ async function startServer() {
           }
         : db.portfolio.seo;
 
+    const mergedIncomingLivePlatforms = Array.isArray(incoming.publicSocialStats)
+      ? mergeFresherSocialPlatforms(
+          db.portfolio.insightsConfig?.liveSocialMetrics?.platforms ?? [],
+          incoming.publicSocialStats.filter(
+            (p): p is LiveSocialPlatformMetric =>
+              Boolean(p && typeof p === 'object' && typeof p.platform === 'string'),
+          ),
+        )
+      : db.portfolio.insightsConfig?.liveSocialMetrics?.platforms;
+
+    const syncedIgStat = mergedIncomingLivePlatforms?.find((p) => p.platform === 'instagram');
+    if (
+      !db.instagramAuth?.accessToken &&
+      !process.env.INSTAGRAM_ACCESS_TOKEN &&
+      syncedIgStat?.status === 'live' &&
+      typeof syncedIgStat.followers === 'number' &&
+      Number.isFinite(syncedIgStat.followers)
+    ) {
+      const incIgMs = Date.parse(syncedIgStat.fetchedAt || '');
+      const localIgMs = Date.parse(db.instagramManualOverride?.updatedAt || '');
+      if (Number.isFinite(incIgMs) && (!Number.isFinite(localIgMs) || incIgMs > localIgMs)) {
+        db = {
+          ...db,
+          instagramManualOverride: {
+            followersCount: Math.max(0, Math.round(syncedIgStat.followers)),
+            followersText:
+              typeof syncedIgStat.followersText === 'string'
+                ? syncedIgStat.followersText.slice(0, 60)
+                : `${Math.round(syncedIgStat.followers).toLocaleString()} followers`,
+            mediaCount: db.instagramManualOverride?.mediaCount,
+            username: syncedIgStat.handle?.replace(/^@+/, '') || db.instagramManualOverride?.username,
+            updatedAt: syncedIgStat.fetchedAt,
+          },
+        };
+      }
+    }
+
     const safeInsightsConfig =
       incoming.insightsConfig &&
       typeof incoming.insightsConfig === 'object' &&
@@ -2073,6 +2656,18 @@ async function startServer() {
               completedChecklistIds: ['setup-bio-hub'],
               feedbackSubmissions: [],
             }),
+            ...(mergedIncomingLivePlatforms
+              ? {
+                  liveSocialMetrics: {
+                    lastFetchedAt:
+                      db.portfolio.insightsConfig?.liveSocialMetrics?.lastFetchedAt ??
+                      mergedIncomingLivePlatforms[0]?.fetchedAt ??
+                      null,
+                    platforms: mergedIncomingLivePlatforms,
+                    posts: db.portfolio.insightsConfig?.liveSocialMetrics?.posts ?? [],
+                  },
+                }
+              : {}),
             connectedSocialIds: Array.isArray(incoming.insightsConfig.connectedSocialIds)
               ? incoming.insightsConfig.connectedSocialIds.filter(
                   (id): id is string => typeof id === 'string' && !FORBIDDEN_RECORD_KEYS.has(id),
@@ -2091,6 +2686,67 @@ async function startServer() {
         ? incoming.qrColorStyle
         : db.portfolio.qrColorStyle ?? 'theme';
 
+    const cleanYoutubeSync =
+      incoming.youtubeSync &&
+      typeof incoming.youtubeSync === 'object' &&
+      !Array.isArray(incoming.youtubeSync)
+        ? {
+            channelId:
+              typeof incoming.youtubeSync.channelId === 'string' &&
+              SAFE_YOUTUBE_CHANNEL_RE.test(incoming.youtubeSync.channelId.trim())
+                ? incoming.youtubeSync.channelId.trim()
+                : db.portfolio.youtubeSync?.channelId || COCO_YOUTUBE_CHANNEL_ID,
+            lastSyncedAt:
+              typeof incoming.youtubeSync.lastSyncedAt === 'string' ||
+              incoming.youtubeSync.lastSyncedAt === null
+                ? incoming.youtubeSync.lastSyncedAt
+                : db.portfolio.youtubeSync?.lastSyncedAt ?? null,
+            weeklyAutoSync:
+              typeof incoming.youtubeSync.weeklyAutoSync === 'boolean'
+                ? incoming.youtubeSync.weeklyAutoSync
+                : db.portfolio.youtubeSync?.weeklyAutoSync ?? true,
+          }
+        : db.portfolio.youtubeSync;
+
+    const cleanGalleryPhotos: GalleryPhoto[] = Array.isArray(incoming.galleryPhotos)
+      ? incoming.galleryPhotos.slice(0, 60).flatMap((item): GalleryPhoto[] => {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) return [];
+          const id = typeof item.id === 'string' ? item.id.trim().slice(0, 128) : '';
+          const title = typeof item.title === 'string' ? item.title.trim().slice(0, 80) : '';
+          const safeImg =
+            typeof item.imageUrl === 'string' ? sanitizeSafeAssetUrl(item.imageUrl) : null;
+          if (!id || !title || !safeImg) return [];
+          const birdTag =
+            item.birdTag === 'coco' || item.birdTag === 'mico' || item.birdTag === 'duo'
+              ? item.birdTag
+              : 'coco';
+          return [
+            {
+              id,
+              title,
+              caption: typeof item.caption === 'string' ? item.caption.trim().slice(0, 260) : '',
+              imageUrl: safeImg,
+              birdTag,
+              dateLabel:
+                typeof item.dateLabel === 'string' ? item.dateLabel.trim().slice(0, 32) : '',
+              objectPosition:
+                typeof item.objectPosition === 'string'
+                  ? item.objectPosition.trim().slice(0, 40)
+                  : 'object-center',
+              likes:
+                typeof item.likes === 'number' && Number.isFinite(item.likes) && item.likes >= 0
+                  ? Math.min(10_000_000, Math.round(item.likes))
+                  : 0,
+              visible: item.visible !== false,
+              createdAt:
+                typeof item.createdAt === 'string'
+                  ? item.createdAt.slice(0, 64)
+                  : new Date().toISOString(),
+            },
+          ];
+        })
+      : db.portfolio.galleryPhotos ?? structuredClone(SEED_GALLERY_PHOTOS);
+
     db = {
       ...db,
       portfolio: {
@@ -2107,11 +2763,13 @@ async function startServer() {
         customDomain: cleanCustomDomain,
         security: cleanSecurity,
         seo: cleanSeo,
+        youtubeSync: cleanYoutubeSync,
         insightsConfig: safeInsightsConfig,
-        galleryPhotos: db.portfolio.galleryPhotos ?? structuredClone(SEED_GALLERY_PHOTOS),
+        galleryPhotos: cleanGalleryPhotos,
       },
     };
     saveDatabase(db);
+    responseCache.invalidate('public:', true);
     res.json(db.portfolio);
   });
 
@@ -2164,7 +2822,7 @@ async function startServer() {
   });
 
   // Owner-only Gallery CRUD (supports safe URL or compressed image upload)
-  app.post('/api/owner/gallery', requireOwner, (req, res) => {
+  app.post('/api/owner/gallery', requireOwner, idempotencyGuard, (req, res) => {
     const photos = db.portfolio.galleryPhotos ?? [];
     if (photos.length >= 60) {
       res.status(400).json({ error: 'Gallery limit of 60 photos reached.' });
@@ -2175,28 +2833,33 @@ async function startServer() {
 
     // Optional base64 image upload (from client-side resized canvas)
     if (typeof req.body?.imageDataUrl === 'string' && req.body.imageDataUrl.startsWith('data:image/')) {
-      const match = req.body.imageDataUrl.match(/^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)$/);
+      const rawDataUrl = req.body.imageDataUrl.trim();
+      const match = rawDataUrl.match(/^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)$/);
       if (!match) {
         res.status(400).json({ error: 'Only JPEG, PNG, or WebP images are supported.' });
         return;
       }
-      const ext = match[1] === 'jpeg' ? 'jpg' : match[1];
-      const buffer = Buffer.from(match[2], 'base64');
-      if (buffer.length === 0 || buffer.length > 750 * 1024) {
-        res.status(400).json({ error: 'Uploaded photo must be under 750 KB.' });
-        return;
+      if (req.body?.storeInlineDataUrl === true && rawDataUrl.length <= 295_000) {
+        imageUrl = rawDataUrl;
+      } else {
+        const ext = match[1] === 'jpeg' ? 'jpg' : match[1];
+        const buffer = Buffer.from(match[2], 'base64');
+        if (buffer.length === 0 || buffer.length > 750 * 1024) {
+          res.status(400).json({ error: 'Uploaded photo must be under 750 KB.' });
+          return;
+        }
+        if (!fs.existsSync(GALLERY_UPLOADS_DIR)) {
+          fs.mkdirSync(GALLERY_UPLOADS_DIR, { recursive: true });
+        }
+        const filename = `${crypto.randomUUID()}.${ext}`;
+        const resolved = path.resolve(GALLERY_UPLOADS_DIR, filename);
+        if (!resolved.startsWith(GALLERY_UPLOADS_DIR + path.sep)) {
+          res.status(400).json({ error: 'Invalid upload destination.' });
+          return;
+        }
+        fs.writeFileSync(resolved, buffer);
+        imageUrl = `/api/gallery-uploads/${filename}`;
       }
-      if (!fs.existsSync(GALLERY_UPLOADS_DIR)) {
-        fs.mkdirSync(GALLERY_UPLOADS_DIR, { recursive: true });
-      }
-      const filename = `${crypto.randomUUID()}.${ext}`;
-      const resolved = path.resolve(GALLERY_UPLOADS_DIR, filename);
-      if (!resolved.startsWith(GALLERY_UPLOADS_DIR + path.sep)) {
-        res.status(400).json({ error: 'Invalid upload destination.' });
-        return;
-      }
-      fs.writeFileSync(resolved, buffer);
-      imageUrl = `/api/gallery-uploads/${filename}`;
     }
 
     const validation = validateGalleryPhotoInput({
@@ -2230,6 +2893,7 @@ async function startServer() {
       },
     };
     saveDatabase(db);
+    responseCache.invalidate('public:', true);
     res.status(201).json({ ok: true, photo: newPhoto, galleryPhotos: nextPhotos });
   });
 
@@ -2269,6 +2933,7 @@ async function startServer() {
       },
     };
     saveDatabase(db);
+    responseCache.invalidate('public:', true);
     res.json({ ok: true, galleryPhotos: nextPhotos });
   });
 
@@ -2300,6 +2965,7 @@ async function startServer() {
       },
     };
     saveDatabase(db);
+    responseCache.invalidate('public:', true);
     res.json({ ok: true, galleryPhotos: nextPhotos });
   });
 
@@ -2356,7 +3022,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/owner/digest/send', requireOwner, async (req, res) => {
+  app.post('/api/owner/digest/send', requireOwner, idempotencyGuard, async (req, res) => {
     const digest = ensureWeeklyDigestConfig();
     const incomingDraft = req.body?.draft
       ? sanitizeDigestDraft(
@@ -2476,6 +3142,11 @@ async function startServer() {
 
   // Public write-only analytics ingestion (visitors record views/clicks without seeing insights)
   app.post('/api/analytics/event', (req, res) => {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    if (!checkAnalyticsEventRateLimit(clientIp)) {
+      res.status(429).json({ error: 'Too many analytics events. Please slow down.' });
+      return;
+    }
     const type = req.body?.type;
     if (type === 'view') {
       const device = Object.values(DeviceViewport).includes(req.body?.device)
@@ -2511,7 +3182,7 @@ async function startServer() {
   });
 
   // Public newsletter/flock subscribe endpoint
-  app.post('/api/subscribe', (req, res) => {
+  app.post('/api/subscribe', idempotencyGuard, (req, res) => {
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     if (!checkSubscribeRateLimit(clientIp)) {
       res.status(429).json({ error: 'Too many requests. Please wait a few minutes and try again.' });
@@ -2554,7 +3225,7 @@ async function startServer() {
   });
 
   // Public sponsor & collab inquiry endpoint (strictly validated & rate-limited)
-  app.post('/api/collab-inquiry', (req, res) => {
+  app.post('/api/collab-inquiry', idempotencyGuard, (req, res) => {
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     if (!checkCollabRateLimit(clientIp)) {
       res.status(429).json({ error: 'Too many inquiries sent recently. Please try again in a few minutes.' });
@@ -2830,6 +3501,7 @@ async function startServer() {
   });
 
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',

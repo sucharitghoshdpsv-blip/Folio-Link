@@ -7,7 +7,7 @@ export const DEFAULT_PASSCODE_HASH =
 
 export const SEED_PORTFOLIO_STATE: PortfolioState = {
   version: 3,
-  theme: ThemeId.Botanical,
+  theme: ThemeId.Christmas,
   darkMode: true,
   qrColorStyle: 'theme',
   profile: {

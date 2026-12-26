@@ -47,6 +47,11 @@
         "publicSocialStats": {
           "type": "array"
         },
+        "security": {
+          "type": "object",
+          "properties": {},
+          "description": "Public visitor lock status, SHA-256 passcodeHash, and visitor hint."
+        },
         "ownerUid": {
           "type": "string",
           "minLength": 1,
@@ -93,7 +98,8 @@
         "imageUrl": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 1000
+          "maxLength": 300000,
+          "pattern": "^((/assets/|/src/assets/|/api/gallery-uploads/|https://|http://)[^\\s]+|data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+)$"
         },
         "birdTag": {
           "type": "string",
@@ -258,6 +264,11 @@
         "dailyHistory": { "type": "array" },
         "connectedSocialIds": { "type": "array" },
         "completedChecklistIds": { "type": "array" },
+        "studioAuth": {
+          "type": "object",
+          "properties": {},
+          "description": "Synced salted scrypt studio passcode hash for cross-server owner fallback unlock."
+        },
         "ownerUid": {
           "type": "string",
           "minLength": 1,
@@ -306,6 +317,35 @@
         }
       },
       "required": ["uid", "email", "role", "grantedAt"]
+    },
+    "OwnerWeeklyDigest": {
+      "title": "OwnerWeeklyDigest",
+      "description": "Owner-only weekly Flock newsletter schedule, saved draft, and bounded history.",
+      "type": "object",
+      "properties": {
+        "schedule": {
+          "type": "object",
+          "properties": {}
+        },
+        "currentDraft": {
+          "type": "object",
+          "properties": {}
+        },
+        "history": {
+          "type": "array"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["schedule", "history", "ownerUid", "updatedAt"]
     }
   },
   "firestore": {
@@ -328,6 +368,10 @@
     "/owner_private/{docId}": {
       "schema": { "$ref": "#/entities/OwnerPrivateAnalytics" },
       "description": "Private analytics and owner insights configuration."
+    },
+    "/owner_digest/{docId}": {
+      "schema": { "$ref": "#/entities/OwnerWeeklyDigest" },
+      "description": "Owner-only weekly Flock digest schedule, draft, and send history."
     },
     "/admins/{uid}": {
       "schema": { "$ref": "#/entities/AdminUser" },

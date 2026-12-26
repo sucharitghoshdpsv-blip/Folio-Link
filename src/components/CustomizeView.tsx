@@ -54,6 +54,7 @@ interface CustomizeViewProps {
   onUpdateState: (updater: (prev: PortfolioState) => PortfolioState) => void;
   onLockNow: () => void;
   onSimulateQrScan?: () => void;
+  onStudioAuthSynced?: (studioAuth: { passcodeHash: string; salt: string }) => void;
 }
 
 export type StudioSection = 'links' | 'gallery' | 'appearance' | 'domain-security' | 'seo';
@@ -80,6 +81,7 @@ export function CustomizeView({
   onUpdateState,
   onLockNow,
   onSimulateQrScan,
+  onStudioAuthSynced,
 }: CustomizeViewProps) {
   const [section, setSection] = useState<StudioSection>(initialSection);
 
@@ -523,7 +525,11 @@ export function CustomizeView({
         },
         body: JSON.stringify({ passcode: ownerPasswordInput.trim() }),
       });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
+      const data = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        studioAuth?: { passcodeHash: string; salt: string };
+      };
       if (!res.ok) {
         setOwnerPassMsg({
           type: 'err',
@@ -531,10 +537,13 @@ export function CustomizeView({
         });
         return;
       }
+      if (data.studioAuth) {
+        onStudioAuthSynced?.(data.studioAuth);
+      }
       setOwnerPasswordInput('');
       setOwnerPassMsg({
         type: 'ok',
-        text: 'Owner studio password updated cleanly.',
+        text: 'Owner studio password updated and synced across your servers.',
       });
     } catch {
       setOwnerPassMsg({ type: 'err', text: 'Failed to update password.' });
@@ -1327,6 +1336,8 @@ export function CustomizeView({
                       onUpdateState((prev) => ({ ...prev, theme: item.id as ThemeId }))
                     }
                     className={`flex flex-col justify-between border p-5 text-left transition-all ${palette.surface} ${
+                      item.id === ThemeId.Christmas ? 'sm:col-span-2' : ''
+                    } ${
                       isSelected
                         ? 'ring-2 ring-offset-1 ring-current'
                         : palette.border

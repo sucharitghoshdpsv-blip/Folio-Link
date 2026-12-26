@@ -135,6 +135,12 @@ export function sanitizeSafeAssetUrl(raw: string): string | null {
   if (/^\/api\/gallery-uploads\/[a-f0-9-]{8,64}\.(jpg|jpeg|png|webp)$/i.test(trimmed)) {
     return trimmed;
   }
+  if (
+    trimmed.length <= 300_000 &&
+    /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)
+  ) {
+    return trimmed;
+  }
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {

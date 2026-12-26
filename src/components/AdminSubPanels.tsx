@@ -12,6 +12,7 @@ import {
   Send,
   Sparkles,
 } from 'lucide-react';
+import { auth } from '../lib/firebase';
 import type { ThemeTokens } from '../data/themes';
 import type {
   PortfolioState,
@@ -21,6 +22,11 @@ import type {
   WorkspaceTab,
 } from '../types/portfolio';
 import { WorkspaceTab as Tabs } from '../types/portfolio';
+import {
+  fetchCloudOwnerDigest,
+  isVerifiedOwnerGoogleUser,
+  syncOwnerDigestToCloud,
+} from '../utils/cloudSync';
 import { buildShareUrl } from '../utils/domain';
 import {
   DEFAULT_WEEKLY_DIGEST_SCHEDULE,
@@ -196,25 +202,64 @@ export function MessagingPanel({
     text: string;
   } | null>(null);
 
+  const [savingDraftCloud, setSavingDraftCloud] = useState(false);
+
   useEffect(() => {
     let active = true;
     async function loadDigest() {
-      if (!ownerToken) return;
       try {
-        const res = await fetch('/api/owner/digest', {
-          headers: { Authorization: `Bearer ${ownerToken}` },
-        });
-        if (!res.ok || !active) return;
-        const data = (await res.json()) as DigestApiPayload;
+        const [serverRes, cloudRes] = await Promise.allSettled([
+          ownerToken
+            ? fetch('/api/owner/digest', {
+                headers: { Authorization: `Bearer ${ownerToken}` },
+              })
+            : Promise.resolve(null),
+          fetchCloudOwnerDigest(),
+        ]);
         if (!active) return;
-        setSchedule(data.schedule);
-        setHistory(data.history ?? []);
-        setNextRunAt(data.nextScheduledRunAt);
-        setEmailConfigured(Boolean(data.emailDeliveryConfigured));
-        setEmailProvider(data.emailDeliveryProvider ?? 'none');
-        setGeminiConfigured(Boolean(data.geminiConfigured));
-        if (data.currentDraft) {
-          setDraft(data.currentDraft);
+
+        let nextSchedule = schedule;
+        let nextDraft: WeeklyDigestDraft | null = null;
+        let nextHistory: WeeklyDigestHistoryEntry[] = [];
+
+        if (
+          serverRes.status === 'fulfilled' &&
+          serverRes.value &&
+          serverRes.value.ok
+        ) {
+          const data = (await serverRes.value.json()) as DigestApiPayload;
+          if (!active) return;
+          nextSchedule = data.schedule;
+          nextHistory = data.history ?? [];
+          setNextRunAt(data.nextScheduledRunAt);
+          setEmailConfigured(Boolean(data.emailDeliveryConfigured));
+          setEmailProvider(data.emailDeliveryProvider ?? 'none');
+          setGeminiConfigured(Boolean(data.geminiConfigured));
+          if (data.currentDraft) {
+            nextDraft = data.currentDraft;
+          }
+        }
+
+        if (cloudRes.status === 'fulfilled' && cloudRes.value) {
+          const cloudDigest = cloudRes.value;
+          nextSchedule = {
+            ...nextSchedule,
+            ...cloudDigest.schedule,
+          };
+          if (cloudDigest.currentDraft) {
+            nextDraft = cloudDigest.currentDraft;
+          }
+          if (cloudDigest.history.length > 0 && nextHistory.length === 0) {
+            nextHistory = cloudDigest.history;
+          } else if (cloudDigest.history.length > nextHistory.length) {
+            nextHistory = cloudDigest.history;
+          }
+        }
+
+        setSchedule(nextSchedule);
+        setHistory(nextHistory);
+        if (nextDraft) {
+          setDraft(nextDraft);
         }
       } catch {
         // Keep defaults
@@ -228,30 +273,50 @@ export function MessagingPanel({
     };
   }, [ownerToken]);
 
+  async function pushDigestCloudUpdate(
+    nextSchedule: WeeklyDigestSchedule,
+    nextDraft: WeeklyDigestDraft | null,
+    nextHistory: WeeklyDigestHistoryEntry[],
+  ) {
+    if (!isVerifiedOwnerGoogleUser(auth.currentUser)) return;
+    await syncOwnerDigestToCloud({
+      schedule: nextSchedule,
+      currentDraft: nextDraft,
+      history: nextHistory,
+    }).catch(() => {});
+  }
+
   async function handleSaveSchedule() {
     setSavingSchedule(true);
     setStatusBanner(null);
     try {
-      const res = await fetch('/api/owner/digest/schedule', {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${ownerToken}`,
-        },
-        body: JSON.stringify(schedule),
-      });
-      const data = (await res.json()) as {
-        error?: string;
-        schedule?: WeeklyDigestSchedule;
-        nextScheduledRunAt?: string | null;
-      };
-      if (!res.ok) {
-        setStatusBanner({ type: 'err', text: data.error || 'Could not save schedule.' });
-        return;
+      let savedSchedule = schedule;
+      if (ownerToken) {
+        const res = await fetch('/api/owner/digest/schedule', {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${ownerToken}`,
+          },
+          body: JSON.stringify(schedule),
+        });
+        const data = (await res.json()) as {
+          error?: string;
+          schedule?: WeeklyDigestSchedule;
+          nextScheduledRunAt?: string | null;
+        };
+        if (!res.ok) {
+          setStatusBanner({ type: 'err', text: data.error || 'Could not save schedule.' });
+          return;
+        }
+        if (data.schedule) {
+          savedSchedule = data.schedule;
+          setSchedule(data.schedule);
+        }
+        setNextRunAt(data.nextScheduledRunAt ?? null);
       }
-      if (data.schedule) setSchedule(data.schedule);
-      setNextRunAt(data.nextScheduledRunAt ?? null);
-      setStatusBanner({ type: 'ok', text: 'Weekly Flock email schedule saved.' });
+      await pushDigestCloudUpdate(savedSchedule, draft, history);
+      setStatusBanner({ type: 'ok', text: 'Weekly Flock email schedule saved & synced.' });
     } catch {
       setStatusBanner({ type: 'err', text: 'Network error saving schedule.' });
     } finally {
@@ -259,11 +324,28 @@ export function MessagingPanel({
     }
   }
 
+  async function handleSaveDraftToCloud() {
+    setSavingDraftCloud(true);
+    setStatusBanner(null);
+    try {
+      const updatedDraft: WeeklyDigestDraft = {
+        ...draft,
+        generatedAt: draft.generatedAt || new Date().toISOString(),
+      };
+      setDraft(updatedDraft);
+      await pushDigestCloudUpdate(schedule, updatedDraft, history);
+      setStatusBanner({ type: 'ok', text: 'Weekly digest draft synced across devices.' });
+    } catch {
+      setStatusBanner({ type: 'err', text: 'Could not sync digest draft to cloud.' });
+    } finally {
+      setSavingDraftCloud(false);
+    }
+  }
+
   async function handleGenerateAiDraft() {
     setGenerating(true);
     setStatusBanner(null);
     try {
-      // Save custom note/schedule tweaks first so the AI immediately uses them
       await fetch('/api/owner/digest/schedule', {
         method: 'PUT',
         headers: {
@@ -288,9 +370,10 @@ export function MessagingPanel({
         return;
       }
       setDraft(data.currentDraft);
+      await pushDigestCloudUpdate(schedule, data.currentDraft, history);
       setStatusBanner({
         type: 'ok',
-        text: 'Fresh AI weekly check-in draft created from Coco’s latest uploads.',
+        text: 'Fresh AI weekly check-in draft created & synced.',
       });
     } catch {
       setStatusBanner({ type: 'err', text: 'Network error generating draft.' });
@@ -330,8 +413,11 @@ export function MessagingPanel({
         });
         return;
       }
+      const nextHist = data.history ?? history;
+      const nextSched = data.schedule ?? schedule;
       if (data.history) setHistory(data.history);
       if (data.schedule) setSchedule(data.schedule);
+      await pushDigestCloudUpdate(nextSched, draft, nextHist);
       setStatusBanner({
         type: 'ok',
         text:
@@ -533,8 +619,18 @@ export function MessagingPanel({
 
               <button
                 type="button"
+                disabled={savingDraftCloud}
+                onClick={() => void handleSaveDraftToCloud()}
+                className={`inline-flex items-center gap-1.5 border px-3.5 py-2 text-xs font-medium whitespace-nowrap disabled:opacity-50 ${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
+              >
+                <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{savingDraftCloud ? 'Syncing...' : 'Save Draft'}</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => void handleCopyBroadcast()}
-                className={`inline-flex items-center gap-1.5 border px-3.5 py-2 text-xs font-medium ${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
+                className={`inline-flex items-center gap-1.5 border px-3.5 py-2 text-xs font-medium whitespace-nowrap ${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
               >
                 {copiedDraft ? (
                   <>

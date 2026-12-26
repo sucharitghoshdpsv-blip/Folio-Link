@@ -1,22 +1,25 @@
 import { useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import { AnimatePresence, motion } from 'motion/react';
+import HalftoneWordmarkFooter from '@/components/ui/halftone-wordmark-footer';
 import Velaris from '@/components/ui/velaris';
 import { auth } from './lib/firebase';
 import { AnalyticsView } from './components/AnalyticsView';
+import { ChristmasAtmosphere } from './components/ChristmasAtmosphere';
 import { CollabKitModal } from './components/CollabKitModal';
 import { CustomizeView, type StudioSection } from './components/CustomizeView';
 import { LinkActionModal } from './components/LinkActionModal';
 import { OwnerAuthModal } from './components/OwnerAuthModal';
 import { PasswordGate } from './components/PasswordGate';
 import { PortfolioView } from './components/PortfolioView';
-import { TopBar } from './components/TopBar';
+import { TopBar, type CloudSyncUiState } from './components/TopBar';
 import { SEED_PORTFOLIO_STATE } from './data/seedPortfolio';
 import { getVelarisPalette, PORTFOLIO_THEMES } from './data/themes';
 import {
   type CollabInquiryType,
   DeviceViewport,
   type GalleryPhoto,
+  type LiveSocialPlatformMetric,
   OwnerSessionStatus,
   PortfolioLink,
   PortfolioState,
@@ -27,22 +30,35 @@ import {
   type YoutubeSyncConfig,
 } from './types/portfolio';
 import {
+  mergeFresherSocialPlatforms,
   mergeOwnerCloudIntoPortfolio,
   mergePublicCloudIntoPortfolio,
+  type StudioAuthHashPair,
 } from './utils/cloudMerge';
 import {
   bootstrapCloudStoreIfNeeded,
   fetchCloudPublicHub,
   isVerifiedOwnerGoogleUser,
   reactCloudGalleryPhoto,
+  setCachedStudioAuth,
   submitCloudCollabInquiry,
   submitCloudSubscriber,
+  subscribeCloudGalleryPhotos,
+  subscribeCloudPublicHub,
   syncGalleryPhotosDiffToCloud,
   syncOwnerAnalyticsToCloud,
   syncOwnerPublicHubToCloud,
+  syncStudioAuthToCloud,
 } from './utils/cloudSync';
 import { isCollabKitLink } from './utils/collabKit';
-import { SEED_GALLERY_PHOTOS } from './utils/galleryAndDigest';
+import {
+  mergeMissingSeedGalleryPhotos,
+  SEED_GALLERY_PHOTOS,
+} from './utils/galleryAndDigest';
+import {
+  buildHalftoneFooterColumns,
+  getHalftoneFooterPalette,
+} from './utils/halftoneFooter';
 import {
   detectDeviceCategory,
   recordLinkClick,
@@ -75,6 +91,39 @@ function hydratePublicState(payload: PublicPortfolioPayload): PortfolioState {
     publicSocialStats: payload.publicSocialStats ?? [],
     galleryPhotos: payload.galleryPhotos ?? structuredClone(SEED_GALLERY_PHOTOS),
   };
+}
+
+function extractReadableSyncError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || 'Cloud sync error');
+  try {
+    const parsed = JSON.parse(raw) as { error?: string };
+    if (typeof parsed.error === 'string' && parsed.error) return parsed.error;
+  } catch {
+    // Plain error message
+  }
+  return raw;
+}
+
+function haveSocialMetricValuesChanged(
+  prevList: LiveSocialPlatformMetric[] = [],
+  nextList: LiveSocialPlatformMetric[] = [],
+): boolean {
+  if (prevList.length !== nextList.length) return true;
+  const prevMap = new Map(prevList.map((p) => [p.id || p.platform, p]));
+  for (const nextItem of nextList) {
+    const key = nextItem.id || nextItem.platform;
+    const prevItem = prevMap.get(key);
+    if (!prevItem) return true;
+    if (
+      prevItem.followers !== nextItem.followers ||
+      prevItem.status !== nextItem.status ||
+      prevItem.followersText !== nextItem.followersText ||
+      prevItem.secondaryStatLabel !== nextItem.secondaryStatLabel
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export default function App() {
@@ -113,12 +162,18 @@ export default function App() {
   const [sessionUnlocked, setSessionUnlocked] = useState(false);
   const [manualLockPreview, setManualLockPreview] = useState(false);
 
+  const [cloudSyncState, setCloudSyncState] = useState<CloudSyncUiState>('idle');
+  const [cloudSyncError, setCloudSyncError] = useState<string>('');
+
   const viewRecordedRef = useRef(false);
   const stateRef = useRef(state);
   stateRef.current = state;
   const cloudSyncTimerRef = useRef<number | null>(null);
   const lastSyncedPhotosRef = useRef<GalleryPhoto[]>(state.galleryPhotos ?? []);
+  const latestCloudHubRef = useRef<Partial<PublicPortfolioPayload> | undefined>(undefined);
+  const latestCloudPhotosRef = useRef<GalleryPhoto[] | undefined>(undefined);
   const cloudBootstrappedUidRef = useRef<string | null>(null);
+  const lastLiveSocialRefreshAtRef = useRef<number>(0);
   const copyrightTapRef = useRef<{ count: number; lastAt: number }>({
     count: 0,
     lastAt: 0,
@@ -160,15 +215,26 @@ export default function App() {
         }
       }
 
-      if (cloudResult.status === 'fulfilled') {
-        const cloudData = cloudResult.value;
-        if (cloudData.hub || cloudData.galleryPhotos?.length) {
-          nextState = mergePublicCloudIntoPortfolio(nextState, cloudData);
-        }
+      const cloudHub =
+        latestCloudHubRef.current ??
+        (cloudResult.status === 'fulfilled' ? cloudResult.value.hub : undefined);
+      const rawCloudPhotos =
+        latestCloudPhotosRef.current ??
+        (cloudResult.status === 'fulfilled' ? cloudResult.value.galleryPhotos : undefined);
+      const cloudPhotos = Array.isArray(rawCloudPhotos)
+        ? mergeMissingSeedGalleryPhotos(rawCloudPhotos, SEED_GALLERY_PHOTOS)
+        : undefined;
+
+      if (cloudHub || cloudPhotos) {
+        nextState = mergePublicCloudIntoPortfolio(nextState, {
+          hub: cloudHub,
+          galleryPhotos: cloudPhotos,
+        });
       }
 
       if (active) {
         lastSyncedPhotosRef.current = nextState.galleryPhotos ?? [];
+        stateRef.current = nextState;
         setState(nextState);
       }
 
@@ -187,7 +253,164 @@ export default function App() {
     };
   }, []);
 
-  // Listen to Firebase Google Auth state and bootstrap owner Cloud Firestore sync
+  // Poll live social follower counts every 60s while active and on tab focus return
+  useEffect(() => {
+    let active = true;
+    let inFlight = false;
+
+    async function refreshLiveSocialStats(force = false) {
+      if (!active || inFlight) return;
+      inFlight = true;
+      try {
+        const headers: Record<string, string> = {};
+        if (ownerToken) {
+          headers.Authorization = `Bearer ${ownerToken}`;
+        }
+        const res = await fetch(
+          `/api/social-stats/live${force ? '?force=1' : ''}`,
+          { headers },
+        );
+        if (!res.ok || !active) return;
+        const data = (await res.json()) as {
+          ok?: boolean;
+          lastFetchedAt?: string | null;
+          platforms?: LiveSocialPlatformMetric[];
+        };
+        lastLiveSocialRefreshAtRef.current = Date.now();
+        if (!Array.isArray(data.platforms) || data.platforms.length === 0) return;
+
+        const prevState = stateRef.current;
+        const nextPublicStats = mergeFresherSocialPlatforms(
+          prevState.publicSocialStats,
+          data.platforms,
+        );
+        const valueChanged = haveSocialMetricValuesChanged(
+          prevState.publicSocialStats,
+          nextPublicStats,
+        );
+
+        const nextInsightsConfig = prevState.insightsConfig
+          ? {
+              ...prevState.insightsConfig,
+              liveSocialMetrics: {
+                lastFetchedAt:
+                  data.lastFetchedAt ??
+                  prevState.insightsConfig.liveSocialMetrics?.lastFetchedAt ??
+                  null,
+                posts: prevState.insightsConfig.liveSocialMetrics?.posts ?? [],
+                platforms: mergeFresherSocialPlatforms(
+                  prevState.insightsConfig.liveSocialMetrics?.platforms,
+                  nextPublicStats,
+                ),
+              },
+            }
+          : prevState.insightsConfig;
+
+        const nextState: PortfolioState = {
+          ...prevState,
+          publicSocialStats: nextPublicStats,
+          ...(nextInsightsConfig ? { insightsConfig: nextInsightsConfig } : {}),
+        };
+
+        stateRef.current = nextState;
+        setState(nextState);
+
+        if (
+          valueChanged &&
+          isVerifiedOwnerGoogleUser(auth.currentUser) &&
+          cloudSyncTimerRef.current === null
+        ) {
+          void syncOwnerPublicHubToCloud(nextState).catch(() => {});
+        }
+      } catch {
+        // Keep last known follower counts on transient network failure
+      } finally {
+        inFlight = false;
+      }
+    }
+
+    const initialTimer = window.setTimeout(() => {
+      void refreshLiveSocialStats(false);
+    }, 1500);
+
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshLiveSocialStats(false);
+      }
+    }, 60_000);
+
+    const onVisibilityChange = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        Date.now() - lastLiveSocialRefreshAtRef.current >= 60_000
+      ) {
+        void refreshLiveSocialStats(false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      active = false;
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [ownerToken]);
+
+  // Real-time Cloud Firestore listeners so owner edits sync live across all servers and visitors
+  const isCloudOwnerLive = isVerifiedOwnerGoogleUser(cloudUser);
+  useEffect(() => {
+    const unsubHub = subscribeCloudPublicHub(
+      (hub) => {
+        latestCloudHubRef.current = hub;
+        // Do not overwrite an unsaved local typing draft waiting in the debounce timer
+        if (isVerifiedOwnerGoogleUser(auth.currentUser) && cloudSyncTimerRef.current !== null) {
+          return;
+        }
+        setState((prev) => {
+          const next = mergePublicCloudIntoPortfolio(prev, { hub });
+          stateRef.current = next;
+          return next;
+        });
+      },
+      (err) => {
+        if (isVerifiedOwnerGoogleUser(auth.currentUser)) {
+          setCloudSyncState('error');
+          setCloudSyncError(extractReadableSyncError(err));
+        }
+      },
+    );
+
+    const unsubGallery = subscribeCloudGalleryPhotos(
+      isCloudOwnerLive,
+      (photos) => {
+        const mergedPhotos = mergeMissingSeedGalleryPhotos(photos, SEED_GALLERY_PHOTOS);
+        latestCloudPhotosRef.current = mergedPhotos;
+        if (isVerifiedOwnerGoogleUser(auth.currentUser) && cloudSyncTimerRef.current !== null) {
+          return;
+        }
+        lastSyncedPhotosRef.current = mergedPhotos;
+        setState((prev) => {
+          const next = mergePublicCloudIntoPortfolio(prev, { galleryPhotos: mergedPhotos });
+          stateRef.current = next;
+          return next;
+        });
+      },
+      (err) => {
+        if (isVerifiedOwnerGoogleUser(auth.currentUser)) {
+          setCloudSyncState('error');
+          setCloudSyncError(extractReadableSyncError(err));
+        }
+      },
+    );
+
+    return () => {
+      unsubHub();
+      unsubGallery();
+    };
+  }, [isCloudOwnerLive]);
+
+  // Listen to Firebase Google Auth state, bootstrap cloud data, and bridge verified Google owner to server session
   useEffect(() => {
     let active = true;
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
@@ -196,6 +419,9 @@ export default function App() {
 
       if (!user) {
         cloudBootstrappedUidRef.current = null;
+        setCachedStudioAuth(null);
+        setCloudSyncState('idle');
+        setCloudSyncError('');
         return;
       }
 
@@ -207,21 +433,96 @@ export default function App() {
         return;
       }
       cloudBootstrappedUidRef.current = user.uid;
+      setCloudSyncState('syncing');
+      setCloudSyncError('');
 
       try {
-        const cloudRes = await bootstrapCloudStoreIfNeeded(stateRef.current);
+        const [cloudRes, idToken] = await Promise.all([
+          bootstrapCloudStoreIfNeeded(stateRef.current),
+          user.getIdToken(),
+        ]);
         if (!active) return;
+
+        let nextOwnerToken = '';
+        let serverStudioAuth: StudioAuthHashPair | undefined;
+        try {
+          const sessRes = await fetch('/api/owner/google-session', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              idToken,
+              studioAuth: cloudRes.cloudPrivateAnalytics?.studioAuth,
+            }),
+          });
+          if (sessRes.ok) {
+            const sessData = (await sessRes.json()) as {
+              token?: string;
+              claimed?: boolean;
+              envConfigured?: boolean;
+              studioAuth?: StudioAuthHashPair;
+            };
+            if (sessData.token) {
+              nextOwnerToken = sessData.token;
+              setOwnerToken(sessData.token);
+              setOwnerSession({
+                authenticated: true,
+                claimed: Boolean(sessData.claimed),
+                envConfigured: Boolean(sessData.envConfigured),
+              });
+            }
+            serverStudioAuth = sessData.studioAuth;
+          }
+        } catch {
+          // Local Express bridge unavailable; Firestore cloud editing continues working
+        }
+
+        if (!active) return;
+
         if (cloudRes.seeded) {
           lastSyncedPhotosRef.current = stateRef.current.galleryPhotos ?? [];
+          if (serverStudioAuth) {
+            await syncStudioAuthToCloud(stateRef.current, serverStudioAuth);
+          }
+          if (active) setCloudSyncState('synced');
           return;
         }
-        setState((prev) => {
-          const merged = mergeOwnerCloudIntoPortfolio(prev, cloudRes);
-          lastSyncedPhotosRef.current = merged.galleryPhotos ?? [];
-          return merged;
+
+        const rawOwnerPhotos = Array.isArray(cloudRes.cloudPhotos) ? cloudRes.cloudPhotos : [];
+        const mergedOwnerPhotos = Array.isArray(cloudRes.cloudPhotos)
+          ? mergeMissingSeedGalleryPhotos(rawOwnerPhotos, SEED_GALLERY_PHOTOS)
+          : undefined;
+        const merged = mergeOwnerCloudIntoPortfolio(stateRef.current, {
+          ...cloudRes,
+          ...(mergedOwnerPhotos ? { cloudPhotos: mergedOwnerPhotos } : {}),
         });
-      } catch {
-        // Keep working with local state if cloud bootstrap transiently fails
+        lastSyncedPhotosRef.current = merged.galleryPhotos ?? [];
+        stateRef.current = merged;
+        setState(merged);
+
+        if (mergedOwnerPhotos && mergedOwnerPhotos.length > rawOwnerPhotos.length) {
+          void syncGalleryPhotosDiffToCloud(rawOwnerPhotos, mergedOwnerPhotos).catch(() => {});
+        }
+
+        if (serverStudioAuth && !cloudRes.cloudPrivateAnalytics?.studioAuth) {
+          await syncStudioAuthToCloud(merged, serverStudioAuth);
+        }
+
+        if (nextOwnerToken) {
+          void fetch('/api/owner/portfolio', {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${nextOwnerToken}`,
+            },
+            body: JSON.stringify(merged),
+          }).catch(() => {});
+        }
+
+        if (active) setCloudSyncState('synced');
+      } catch (err) {
+        if (!active) return;
+        setCloudSyncState('error');
+        setCloudSyncError(extractReadableSyncError(err));
       }
     });
 
@@ -306,27 +607,62 @@ export default function App() {
     }
   }
 
+  async function flushCloudOwnerSync(): Promise<void> {
+    if (cloudSyncTimerRef.current !== null) {
+      window.clearTimeout(cloudSyncTimerRef.current);
+      cloudSyncTimerRef.current = null;
+    }
+    if (!isVerifiedOwnerGoogleUser(auth.currentUser)) return;
+    const latest = stateRef.current;
+    const prevPhotos = lastSyncedPhotosRef.current;
+    const nextPhotos = latest.galleryPhotos ?? [];
+    setCloudSyncState('syncing');
+    setCloudSyncError('');
+    try {
+      await Promise.all([
+        syncOwnerPublicHubToCloud(latest),
+        syncOwnerAnalyticsToCloud(latest),
+        syncGalleryPhotosDiffToCloud(prevPhotos, nextPhotos),
+      ]);
+      lastSyncedPhotosRef.current = nextPhotos;
+      setCloudSyncState('synced');
+    } catch (err) {
+      setCloudSyncState('error');
+      setCloudSyncError(extractReadableSyncError(err));
+    }
+  }
+
   function scheduleCloudOwnerSync() {
     if (!isVerifiedOwnerGoogleUser(auth.currentUser)) return;
     if (cloudSyncTimerRef.current !== null) {
       window.clearTimeout(cloudSyncTimerRef.current);
     }
+    setCloudSyncState('syncing');
+    setCloudSyncError('');
     cloudSyncTimerRef.current = window.setTimeout(() => {
-      cloudSyncTimerRef.current = null;
-      const latest = stateRef.current;
-      const prevPhotos = lastSyncedPhotosRef.current;
-      const nextPhotos = latest.galleryPhotos ?? [];
-      void Promise.all([
-        syncOwnerPublicHubToCloud(latest),
-        syncOwnerAnalyticsToCloud(latest),
-        syncGalleryPhotosDiffToCloud(prevPhotos, nextPhotos),
-      ])
-        .then(() => {
-          lastSyncedPhotosRef.current = nextPhotos;
-        })
-        .catch(() => {});
-    }, 1200);
+      void flushCloudOwnerSync();
+    }, 1000);
   }
+
+  // Flush pending cloud edits cleanly if the user closes or switches away from the tab
+  useEffect(() => {
+    const flushPending = () => {
+      if (cloudSyncTimerRef.current !== null && isVerifiedOwnerGoogleUser(auth.currentUser)) {
+        void flushCloudOwnerSync();
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        flushPending();
+      }
+    };
+    window.addEventListener('pagehide', flushPending);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('pagehide', flushPending);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, []);
 
   // Fetch full private analytics + state when owner logs in via studio password
   async function handleOwnerAuthenticated(token: string) {
@@ -343,31 +679,36 @@ export default function App() {
       });
       if (res.ok) {
         const fullState = (await res.json()) as PortfolioState;
-        setState((prev) =>
-          isVerifiedOwnerGoogleUser(auth.currentUser)
-            ? mergeOwnerCloudIntoPortfolio(fullState, {
-                cloudPhotos: prev.galleryPhotos,
-                cloudSubscribers: prev.analytics.subscribers,
-                cloudInquiries: prev.analytics.collabInquiries,
+        const nextState = isVerifiedOwnerGoogleUser(auth.currentUser)
+          ? mergeOwnerCloudIntoPortfolio(fullState, {
+              cloudHub: latestCloudHubRef.current,
+              cloudPhotos: latestCloudPhotosRef.current ?? stateRef.current.galleryPhotos,
+              cloudSubscribers: stateRef.current.analytics.subscribers,
+              cloudInquiries: stateRef.current.analytics.collabInquiries,
+            })
+          : latestCloudHubRef.current || latestCloudPhotosRef.current
+            ? mergePublicCloudIntoPortfolio(fullState, {
+                hub: latestCloudHubRef.current,
+                galleryPhotos: latestCloudPhotosRef.current,
               })
-            : fullState,
-        );
+            : fullState;
+        stateRef.current = nextState;
+        setState(nextState);
       }
     } catch {
       // Ignore transient network errors
     }
   }
 
-  function handleLockOwner() {
-    if (cloudSyncTimerRef.current !== null) {
-      window.clearTimeout(cloudSyncTimerRef.current);
-      cloudSyncTimerRef.current = null;
-    }
+  async function handleLockOwner() {
+    await flushCloudOwnerSync();
+    await fetch('/api/owner/logout', { method: 'POST' }).catch(() => {});
     setOwnerToken('');
     setOwnerSession((prev) => ({ ...prev, authenticated: false }));
+    setCachedStudioAuth(null);
     if (auth.currentUser) {
       cloudBootstrappedUidRef.current = null;
-      void signOut(auth).catch(() => {});
+      await signOut(auth).catch(() => {});
     }
     if (
       activeTab === WorkspaceTab.Analytics ||
@@ -375,7 +716,7 @@ export default function App() {
     ) {
       setActiveTab(WorkspaceTab.Portfolio);
     }
-    // Strip private analytics from client memory immediately
+    // Strip private analytics from client memory immediately while keeping synced public data intact
     setState((prev) =>
       hydratePublicState({
         version: prev.version,
@@ -401,20 +742,19 @@ export default function App() {
   function updatePortfolioAndPersist(
     updater: (prev: PortfolioState) => PortfolioState,
   ) {
-    setState((prev) => {
-      const next = updater(prev);
-      if (ownerToken) {
-        void fetch('/api/owner/portfolio', {
-          method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${ownerToken}`,
-          },
-          body: JSON.stringify(next),
-        }).catch(() => {});
-      }
-      return next;
-    });
+    const next = updater(stateRef.current);
+    stateRef.current = next;
+    setState(next);
+    if (ownerToken) {
+      void fetch('/api/owner/portfolio', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify(next),
+      }).catch(() => {});
+    }
     scheduleCloudOwnerSync();
   }
 
@@ -662,11 +1002,13 @@ export default function App() {
         hasVideo?: boolean;
       };
 
-      setState((prev) => ({
-        ...prev,
+      const nextState: PortfolioState = {
+        ...stateRef.current,
         links: data.links.map((l) => ({ ...l, clicks: l.clicks ?? 0 })),
-        youtubeSync: data.youtubeSync ?? prev.youtubeSync,
-      }));
+        youtubeSync: data.youtubeSync ?? stateRef.current.youtubeSync,
+      };
+      stateRef.current = nextState;
+      setState(nextState);
       scheduleCloudOwnerSync();
 
       const shortsNum = data.shortsCount ?? 4;
@@ -687,6 +1029,9 @@ export default function App() {
     photoId: string,
     action: 'like' | 'unlike',
   ): Promise<void> {
+    const previousLikes =
+      stateRef.current.galleryPhotos?.find((p) => p.id === photoId)?.likes ?? 0;
+
     setState((prev) => ({
       ...prev,
       galleryPhotos: (prev.galleryPhotos ?? []).map((p) =>
@@ -705,14 +1050,28 @@ export default function App() {
         reactCloudGalleryPhoto(photoId, action),
       ]);
 
+      const serverOk = serverRes.status === 'fulfilled' && serverRes.value.ok;
+      const cloudOk = cloudRes.status === 'fulfilled' && typeof cloudRes.value === 'number';
+
       let nextLikes: number | null = null;
-      if (cloudRes.status === 'fulfilled' && typeof cloudRes.value === 'number') {
-        nextLikes = cloudRes.value;
-      } else if (serverRes.status === 'fulfilled' && serverRes.value.ok) {
+      if (cloudOk) {
+        nextLikes = cloudRes.value as number;
+      } else if (serverOk) {
         const data = (await serverRes.value.json()) as { id?: string; likes?: number };
         if (typeof data.likes === 'number') {
           nextLikes = data.likes;
         }
+      }
+
+      if (!serverOk && !cloudOk) {
+        // Roll back optimistic reaction when both persistence paths reject
+        setState((prev) => ({
+          ...prev,
+          galleryPhotos: (prev.galleryPhotos ?? []).map((p) =>
+            p.id === photoId ? { ...p, likes: previousLikes } : p,
+          ),
+        }));
+        return;
       }
 
       if (typeof nextLikes === 'number') {
@@ -724,7 +1083,12 @@ export default function App() {
         }));
       }
     } catch {
-      // Keep optimistic update on transient network error
+      setState((prev) => ({
+        ...prev,
+        galleryPhotos: (prev.galleryPhotos ?? []).map((p) =>
+          p.id === photoId ? { ...p, likes: previousLikes } : p,
+        ),
+      }));
     }
   }
 
@@ -746,11 +1110,14 @@ export default function App() {
         height="100vh"
         className={`!fixed inset-0 z-0 pointer-events-none transition-opacity duration-300 ${velarisPalette.opacityClass}`}
       />
+      {activeTheme.id === ThemeId.Christmas && (
+        <ChristmasAtmosphere darkMode={state.darkMode} />
+      )}
       <div className="relative z-10 flex min-h-screen flex-col">
       <main className="flex-1">
         <AnimatePresence mode="wait">
           <motion.div
-            key={`${activeTab}-${state.theme}-${isOwner ? 'owner' : 'visitor'}`}
+            key={`${activeTab}-${isOwner ? 'owner' : 'visitor'}`}
             initial={{ opacity: 0, y: 6 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -4 }}
@@ -806,7 +1173,10 @@ export default function App() {
                     headers: { Authorization: `Bearer ${ownerToken}` },
                   });
                   if (res.ok) {
-                    setState((await res.json()) as PortfolioState);
+                    const nextState = (await res.json()) as PortfolioState;
+                    stateRef.current = nextState;
+                    setState(nextState);
+                    scheduleCloudOwnerSync();
                   }
                 }}
                 onRecordDemoVisit={async (device: DeviceViewport) => {
@@ -830,6 +1200,17 @@ export default function App() {
                 initialSection={customizeInitialSection}
                 onUpdateState={updatePortfolioAndPersist}
                 onLockNow={() => setManualLockPreview(true)}
+                onStudioAuthSynced={(studioAuth) => {
+                  if (!isVerifiedOwnerGoogleUser(auth.currentUser)) return;
+                  setCloudSyncState('syncing');
+                  setCloudSyncError('');
+                  void syncStudioAuthToCloud(stateRef.current, studioAuth)
+                    .then(() => setCloudSyncState('synced'))
+                    .catch((err) => {
+                      setCloudSyncState('error');
+                      setCloudSyncError(extractReadableSyncError(err));
+                    });
+                }}
                 onSimulateQrScan={async () => {
                   const device = detectDeviceCategory(window.innerWidth);
                   await fetch('/api/analytics/event', {
@@ -850,58 +1231,51 @@ export default function App() {
           activeTab={activeTab}
           isOwner={isOwner}
           isCloudSynced={isCloudOwner}
+          cloudSyncState={cloudSyncState}
+          cloudSyncError={cloudSyncError}
+          onRetryCloudSync={() => {
+            void flushCloudOwnerSync();
+          }}
           onSelectTab={handleSelectTab}
           onOpenAuthModal={() => setAuthModalOpen(true)}
-          onLockOwner={handleLockOwner}
+          onLockOwner={() => {
+            void handleLockOwner();
+          }}
           theme={activeTheme}
           darkMode={state.darkMode}
         />
       )}
 
-      <footer className={`border-t py-6 ${palette.border}`}>
-        <div className="flex w-full flex-col gap-3 px-5 text-xs sm:px-6">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <p
-              onClick={handleCopyrightTrigger}
-              className={`select-none ${palette.textSecondary}`}
-            >
-              © 2026 {state.profile.name} ({state.profile.handle})
-            </p>
-            <div className="flex items-center gap-4">
-              <button
-                type="button"
-                onClick={() => setCollabModalOpen(true)}
-                className={`hover:underline ${palette.textSecondary}`}
-              >
-                Collab Kit
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveTab(WorkspaceTab.Portfolio);
-                  window.setTimeout(() => {
-                    document
-                      .getElementById('bio-hub-qr')
-                      ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                  }, 120);
-                }}
-                className={`hover:underline ${palette.textSecondary}`}
-              >
-                QR Code
-              </button>
-              {isOwner && (
-                <button
-                  type="button"
-                  onClick={() => setActiveTab(WorkspaceTab.Customize)}
-                  className={`hover:underline ${palette.textSecondary}`}
-                >
-                  Link Dropper
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
-      </footer>
+      <HalftoneWordmarkFooter
+        wordmark={state.profile.name || 'Coco the Birb'}
+        label={state.profile.name}
+        meta={`© 2026 · ${state.profile.handle}`}
+        palette={getHalftoneFooterPalette(activeTheme.id, state.darkMode)}
+        fontFamily='"Outfit", "Plus Jakarta Sans", system-ui, sans-serif'
+        fontWeight={700}
+        monoFamily='"JetBrains Mono", ui-monospace, monospace'
+        dotGap={6}
+        crop={0.18}
+        height="clamp(430px, 40vw, 540px)"
+        onBrandClick={handleCopyrightTrigger}
+        columns={buildHalftoneFooterColumns({
+          socials: state.socials,
+          contactEmail: state.profile.contactEmail,
+          isOwner,
+          onNavigateSection: (sectionId) => {
+            setActiveTab(WorkspaceTab.Portfolio);
+            window.setTimeout(() => {
+              document
+                .getElementById(sectionId)
+                ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }, 120);
+          },
+          onOpenCollabKit: () => setCollabModalOpen(true),
+          onOpenLinkDropper: isOwner
+            ? () => setActiveTab(WorkspaceTab.Customize)
+            : undefined,
+        })}
+      />
 
       <LinkActionModal
         link={liveSelectedLink}
@@ -921,11 +1295,10 @@ export default function App() {
       <CollabKitModal
         open={collabModalOpen}
         profile={state.profile}
-        socialMetrics={
-          state.insightsConfig?.liveSocialMetrics?.platforms?.length
-            ? state.insightsConfig.liveSocialMetrics.platforms
-            : state.publicSocialStats
-        }
+        socialMetrics={mergeFresherSocialPlatforms(
+          state.publicSocialStats,
+          state.insightsConfig?.liveSocialMetrics?.platforms,
+        )}
         theme={activeTheme}
         darkMode={state.darkMode}
         onClose={() => setCollabModalOpen(false)}

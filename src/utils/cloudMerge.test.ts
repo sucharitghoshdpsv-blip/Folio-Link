@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { SEED_PORTFOLIO_STATE } from '../data/seedPortfolio';
 import { DeviceViewport, ThemeId, type PortfolioState } from '../types/portfolio';
 import {
+  mergeFresherSocialPlatforms,
   mergeOwnerCloudIntoPortfolio,
   mergePublicCloudIntoPortfolio,
 } from './cloudMerge';
@@ -142,4 +143,73 @@ test('mergeOwnerCloudIntoPortfolio deduplicates subscribers, preserves reviewed 
   assert.equal(merged.links[0].clicks, 87);
   assert.ok(merged.insightsConfig?.connectedSocialIds.includes('youtube'));
   assert.ok(merged.insightsConfig?.completedChecklistIds.includes('setup-connect-socials'));
+});
+
+test('mergePublicCloudIntoPortfolio applies cloud visitor lock, passcodeHash, and hint when provided', () => {
+  const local: PortfolioState = {
+    ...structuredClone(SEED_PORTFOLIO_STATE),
+  };
+  const updatedHash = 'b'.repeat(64);
+
+  const merged = mergePublicCloudIntoPortfolio(local, {
+    hub: {
+      security: {
+        fullSiteLocked: true,
+        passcodeHash: updatedHash,
+        hint: 'Ask Coco for the new code',
+        isDefaultDemoCode: false,
+      },
+    },
+  });
+
+  assert.equal(merged.security.fullSiteLocked, true);
+  assert.equal(merged.security.passcodeHash, updatedHash);
+  assert.equal(merged.security.hint, 'Ask Coco for the new code');
+  assert.equal(merged.security.isDefaultDemoCode, false);
+});
+
+test('mergeFresherSocialPlatforms keeps newer server live counts while preserving newer cloud updates', () => {
+  const localStats = [
+    {
+      id: 'youtube' as const,
+      platform: 'youtube' as const,
+      label: 'YouTube',
+      handle: '@Coco_the_birb',
+      profileUrl: 'https://www.youtube.com/@Coco_the_birb',
+      followers: 9530,
+      followersText: '9.53K subscribers',
+      status: 'live' as const,
+      fetchedAt: '2026-12-20T08:40:00.000Z',
+    },
+    {
+      id: 'instagram' as const,
+      platform: 'instagram' as const,
+      label: 'Instagram',
+      handle: '@its_cocothebirb',
+      profileUrl: 'https://www.instagram.com/ITS_COCOTHEBIRB',
+      followers: 3800,
+      followersText: '3.8K+ followers',
+      status: 'live' as const,
+      fetchedAt: '2026-12-12T08:45:00.000Z',
+    },
+  ];
+
+  const staleCloud = [
+    {
+      ...localStats[0],
+      followers: 8920,
+      followersText: '8.92K subscribers',
+      fetchedAt: '2026-12-10T08:00:00.000Z',
+    },
+    {
+      ...localStats[1],
+      followers: 4210,
+      followersText: '4,210 followers',
+      fetchedAt: '2026-12-20T08:30:00.000Z',
+    },
+  ];
+
+  const merged = mergeFresherSocialPlatforms(localStats, staleCloud);
+  assert.equal(merged[0].followers, 9530);
+  assert.equal(merged[1].followers, 4210);
 });

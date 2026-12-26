@@ -8,8 +8,10 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
+import { auth } from '../lib/firebase';
 import type { ThemeTokens } from '../data/themes';
 import type { GalleryBirdTag, GalleryPhoto } from '../types/portfolio';
+import { isVerifiedOwnerGoogleUser } from '../utils/cloudSync';
 import {
   GALLERY_BIRD_OPTIONS,
   getBirdTagLabel,
@@ -24,6 +26,8 @@ interface GalleryManagerPanelProps {
   onPhotosChange: (nextPhotos: GalleryPhoto[]) => void;
 }
 
+const MAX_CLOUD_DATA_URL_LENGTH = 220_000;
+
 async function compressImageToDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -32,20 +36,42 @@ async function compressImageToDataUrl(file: File): Promise<string> {
       const img = new Image();
       img.onerror = () => reject(new Error('Unsupported image format.'));
       img.onload = () => {
-        const maxSide = 1280;
-        const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
-        const targetW = Math.max(1, Math.round(img.width * scale));
-        const targetH = Math.max(1, Math.round(img.height * scale));
-        const canvas = document.createElement('canvas');
-        canvas.width = targetW;
-        canvas.height = targetH;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          reject(new Error('Canvas compression unavailable.'));
-          return;
+        const renderAt = (maxSide: number, quality: number): string => {
+          const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+          const targetW = Math.max(1, Math.round(img.width * scale));
+          const targetH = Math.max(1, Math.round(img.height * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = targetW;
+          canvas.height = targetH;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            throw new Error('Canvas compression unavailable.');
+          }
+          ctx.drawImage(img, 0, 0, targetW, targetH);
+          const webpDataUrl = canvas.toDataURL('image/webp', quality);
+          if (webpDataUrl.startsWith('data:image/webp')) {
+            return webpDataUrl;
+          }
+          return canvas.toDataURL('image/jpeg', quality);
+        };
+
+        try {
+          let result = renderAt(960, 0.82);
+          for (const q of [0.72, 0.6, 0.5]) {
+            if (result.length <= MAX_CLOUD_DATA_URL_LENGTH) break;
+            result = renderAt(960, q);
+          }
+          if (result.length > 280_000) {
+            result = renderAt(720, 0.55);
+          }
+          if (result.length > 290_000) {
+            reject(new Error('Photo is still too detailed after compression. Pick a smaller photo or paste an image link.'));
+            return;
+          }
+          resolve(result);
+        } catch (err) {
+          reject(err instanceof Error ? err : new Error('Canvas compression unavailable.'));
         }
-        ctx.drawImage(img, 0, 0, targetW, targetH);
-        resolve(canvas.toDataURL('image/jpeg', 0.82));
       };
       img.src = String(reader.result);
     };
@@ -106,48 +132,98 @@ export function GalleryManagerPanel({
       return;
     }
 
+    const canFallbackToCloud = isVerifiedOwnerGoogleUser(auth.currentUser);
+    const buildDirectPhoto = (): GalleryPhoto | null => {
+      const safeAsset = sanitizeSafeAssetUrl(imageDataUrl || imageUrl.trim());
+      if (!safeAsset) return null;
+      return {
+        id: `photo-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        title: title.trim().slice(0, 80),
+        caption: caption.trim().slice(0, 260),
+        imageUrl: safeAsset,
+        birdTag,
+        dateLabel: dateLabel.trim().slice(0, 24) || 'Dec 2026',
+        objectPosition: 'object-center',
+        likes: 0,
+        visible: true,
+        createdAt: new Date().toISOString(),
+      };
+    };
+
     setSaving(true);
     try {
-      const res = await fetch('/api/owner/gallery', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${ownerToken}`,
-        },
-        body: JSON.stringify({
-          title: title.trim(),
-          caption: caption.trim(),
-          birdTag,
-          dateLabel: dateLabel.trim(),
-          ...(imageDataUrl ? { imageDataUrl } : { imageUrl: imageUrl.trim() }),
-        }),
-      });
-      const data = (await res.json()) as {
-        error?: string;
-        galleryPhotos?: GalleryPhoto[];
-      };
-      if (!res.ok) {
-        setError(data.error || 'Could not add photo.');
-        return;
+      let updatedViaServer = false;
+      if (ownerToken) {
+        try {
+          const res = await fetch('/api/owner/gallery', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${ownerToken}`,
+            },
+            body: JSON.stringify({
+              title: title.trim(),
+              caption: caption.trim(),
+              birdTag,
+              dateLabel: dateLabel.trim(),
+              ...(imageDataUrl
+                ? { imageDataUrl, storeInlineDataUrl: true }
+                : { imageUrl: imageUrl.trim() }),
+            }),
+          });
+          const data = (await res.json()) as {
+            error?: string;
+            galleryPhotos?: GalleryPhoto[];
+          };
+          if (res.ok && data.galleryPhotos) {
+            onPhotosChange(data.galleryPhotos);
+            updatedViaServer = true;
+          } else if (!canFallbackToCloud) {
+            setError(data.error || 'Could not add photo.');
+            return;
+          }
+        } catch {
+          if (!canFallbackToCloud) {
+            setError('Network error adding photo.');
+            return;
+          }
+        }
       }
-      if (data.galleryPhotos) {
-        onPhotosChange(data.galleryPhotos);
+
+      if (!updatedViaServer) {
+        if (!canFallbackToCloud) {
+          setError('Owner session required to add photos.');
+          return;
+        }
+        const directPhoto = buildDirectPhoto();
+        if (!directPhoto) {
+          setError('Provide a valid HTTPS image URL or compressed JPEG/PNG/WebP photo.');
+          return;
+        }
+        onPhotosChange([directPhoto, ...photos]);
       }
+
       setTitle('');
       setCaption('');
       setImageUrl('');
       setImageDataUrl('');
       setPreviewName('');
       if (fileInputRef.current) fileInputRef.current.value = '';
-      setStatusMsg('Added to the Coco & Mico Photo Gallery.');
-    } catch {
-      setError('Network error adding photo.');
+      setStatusMsg('Added to the Coco & Mico Photo Gallery and synced to cloud.');
     } finally {
       setSaving(false);
     }
   }
 
   async function handleToggleVisible(photo: GalleryPhoto) {
+    const canFallbackToCloud = isVerifiedOwnerGoogleUser(auth.currentUser);
+    const optimistic = photos.map((p) =>
+      p.id === photo.id ? { ...p, visible: !p.visible } : p,
+    );
+    if (!ownerToken && canFallbackToCloud) {
+      onPhotosChange(optimistic);
+      return;
+    }
     try {
       const res = await fetch(`/api/owner/gallery/${encodeURIComponent(photo.id)}`, {
         method: 'PATCH',
@@ -160,13 +236,23 @@ export function GalleryManagerPanel({
       const data = (await res.json()) as { galleryPhotos?: GalleryPhoto[] };
       if (res.ok && data.galleryPhotos) {
         onPhotosChange(data.galleryPhotos);
+      } else if (canFallbackToCloud) {
+        onPhotosChange(optimistic);
       }
     } catch {
-      // Ignore transient error
+      if (canFallbackToCloud) {
+        onPhotosChange(optimistic);
+      }
     }
   }
 
   async function handleDelete(photoId: string) {
+    const canFallbackToCloud = isVerifiedOwnerGoogleUser(auth.currentUser);
+    const optimistic = photos.filter((p) => p.id !== photoId);
+    if (!ownerToken && canFallbackToCloud) {
+      onPhotosChange(optimistic);
+      return;
+    }
     try {
       const res = await fetch(`/api/owner/gallery/${encodeURIComponent(photoId)}`, {
         method: 'DELETE',
@@ -175,9 +261,13 @@ export function GalleryManagerPanel({
       const data = (await res.json()) as { galleryPhotos?: GalleryPhoto[] };
       if (res.ok && data.galleryPhotos) {
         onPhotosChange(data.galleryPhotos);
+      } else if (canFallbackToCloud) {
+        onPhotosChange(optimistic);
       }
     } catch {
-      // Ignore transient error
+      if (canFallbackToCloud) {
+        onPhotosChange(optimistic);
+      }
     }
   }
 

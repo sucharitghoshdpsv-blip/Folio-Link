@@ -1,5 +1,6 @@
 export const ThemeId = {
   Botanical: 'botanical',
+  Christmas: 'christmas',
   Minimalist: 'minimalist',
   Retro: 'retro',
   Cyberpunk: 'cyberpunk',

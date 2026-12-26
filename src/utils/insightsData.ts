@@ -4,6 +4,7 @@ import type {
   PortfolioState,
   SocialPlatform,
 } from '../types/portfolio.ts';
+import { mergeFresherSocialPlatforms } from './cloudMerge.ts';
 
 export type SampleCardKey =
   | 'activity'
@@ -363,7 +364,11 @@ export function buildInsightsSnapshot(
     },
   ];
 
-  const liveMap = new Map((liveSocials?.platforms ?? []).map((p) => [p.id, p]));
+  const mergedLivePlatforms = mergeFresherSocialPlatforms(
+    state.publicSocialStats,
+    liveSocials?.platforms,
+  );
+  const liveMap = new Map(mergedLivePlatforms.map((p) => [p.id, p]));
   const socialLinkMap = new Map(state.socials.map((s) => [s.platform, s]));
 
   const followerGrowth: FollowerGrowthEntry[] = platformBases.map((base) => {

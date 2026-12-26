@@ -729,12 +729,15 @@ test('security helpers block IPv6-mapped IPv4/CGNAT SSRF, unsafe URL schemes, XS
   // URL scheme & asset path sanitization
   assert.equal(sanitizeHrefUrl('javascript:alert(1)'), null);
   assert.equal(sanitizeHrefUrl('data:text/html,<script>alert(1)</script>'), null);
+  assert.equal(sanitizeHrefUrl('mailto:test@example.com\r\nbcc:evil@example.com'), null);
   assert.equal(sanitizeHrefUrl('https://www.youtube.com/@Coco_the_birb'), 'https://www.youtube.com/@Coco_the_birb');
   assert.equal(sanitizeHrefUrl('mailto:cocothebirb.official@gmail.com'), 'mailto:cocothebirb.official@gmail.com');
 
   assert.equal(sanitizeSafeAssetUrl('/assets/aistudio/coco.jpg'), '/assets/aistudio/coco.jpg');
   assert.equal(sanitizeSafeAssetUrl('/assets/../etc/passwd'), null);
   assert.equal(sanitizeSafeAssetUrl('data:image/svg+xml,<svg onload=alert(1)>'), null);
+  assert.equal(sanitizeSafeAssetUrl('data:image/jpeg;base64,abc<script>alert(1)</script>'), null);
+  assert.equal(sanitizeSafeAssetUrl('data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=='), 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==');
 
   // HTML escaping
   assert.equal(

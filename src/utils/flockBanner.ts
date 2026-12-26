@@ -33,6 +33,8 @@ export function resolveFlockAccentPreset(
     case ThemeId.Botanical:
     case ThemeId.Retro:
       return 'emerald-aurora';
+    case ThemeId.Christmas:
+      return darkMode ? 'crimson-rose' : 'emerald-aurora';
     case ThemeId.Minimalist:
       return 'midnight-noir';
     case ThemeId.Cyberpunk:

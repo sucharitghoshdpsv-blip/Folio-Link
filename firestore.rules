@@ -55,7 +55,8 @@ service cloud.firestore {
         data.keys().hasOnly([
           'version', 'theme', 'darkMode', 'qrColorStyle',
           'profile', 'customDomain', 'seo', 'youtubeSync',
-          'links', 'socials', 'publicSocialStats', 'ownerUid', 'updatedAt'
+          'links', 'socials', 'publicSocialStats', 'security',
+          'ownerUid', 'updatedAt'
         ]) &&
         data.version is number &&
         data.version >= 1 &&
@@ -80,6 +81,22 @@ service cloud.firestore {
           data.publicSocialStats is list &&
           data.publicSocialStats.size() <= 12 &&
           (data.publicSocialStats.size() == 0 || data.publicSocialStats[0] is map)
+        )) &&
+        (!('security' in data) || (
+          data.security is map &&
+          data.security.keys().hasAll([
+            'fullSiteLocked', 'passcodeHash', 'hint', 'isDefaultDemoCode'
+          ]) &&
+          data.security.keys().hasOnly([
+            'fullSiteLocked', 'passcodeHash', 'hint', 'isDefaultDemoCode'
+          ]) &&
+          data.security.fullSiteLocked is bool &&
+          data.security.passcodeHash is string &&
+          data.security.passcodeHash.size() == 64 &&
+          data.security.passcodeHash.matches('^[a-fA-F0-9]{64}$') &&
+          data.security.hint is string &&
+          data.security.hint.size() <= 140 &&
+          data.security.isDefaultDemoCode is bool
         )) &&
         data.ownerUid is string &&
         data.ownerUid == request.auth.uid &&
@@ -107,7 +124,8 @@ service cloud.firestore {
         data.caption.size() <= 260 &&
         data.imageUrl is string &&
         data.imageUrl.size() >= 1 &&
-        data.imageUrl.size() <= 1000 &&
+        data.imageUrl.size() <= 300000 &&
+        data.imageUrl.matches('^((/assets/|/src/assets/|/api/gallery-uploads/|https://|http://)[^\\s]+|data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+)$') &&
         data.birdTag in ['coco', 'mico', 'duo'] &&
         data.dateLabel is string &&
         data.dateLabel.size() <= 32 &&
@@ -180,7 +198,7 @@ service cloud.firestore {
           'totalViews', 'qrScans', 'deviceBreakdown',
           'linkClicks', 'socialClicks', 'dailyHistory',
           'connectedSocialIds', 'completedChecklistIds',
-          'ownerUid', 'updatedAt'
+          'studioAuth', 'ownerUid', 'updatedAt'
         ]) &&
         data.totalViews is number &&
         data.totalViews >= 0 &&
@@ -204,6 +222,32 @@ service cloud.firestore {
           data.completedChecklistIds.size() <= 40 &&
           (data.completedChecklistIds.size() == 0 || data.completedChecklistIds[0] is string)
         )) &&
+        (!('studioAuth' in data) || (
+          data.studioAuth is map &&
+          data.studioAuth.keys().hasAll(['passcodeHash', 'salt']) &&
+          data.studioAuth.keys().hasOnly(['passcodeHash', 'salt']) &&
+          data.studioAuth.passcodeHash is string &&
+          data.studioAuth.passcodeHash.size() == 128 &&
+          data.studioAuth.passcodeHash.matches('^[a-fA-F0-9]{128}$') &&
+          data.studioAuth.salt is string &&
+          data.studioAuth.salt.size() == 32 &&
+          data.studioAuth.salt.matches('^[a-fA-F0-9]{32}$')
+        )) &&
+        data.ownerUid is string &&
+        data.ownerUid == request.auth.uid &&
+        data.ownerUid.size() <= 128 &&
+        data.ownerUid.matches('^[a-zA-Z0-9_-]+$') &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidOwnerWeeklyDigest(data) {
+      return data.keys().hasAll(['schedule', 'history', 'ownerUid', 'updatedAt']) &&
+        data.keys().hasOnly(['schedule', 'currentDraft', 'history', 'ownerUid', 'updatedAt']) &&
+        data.schedule is map &&
+        (!('currentDraft' in data) || data.currentDraft == null || data.currentDraft is map) &&
+        data.history is list &&
+        data.history.size() <= 30 &&
+        (data.history.size() == 0 || data.history[0] is map) &&
         data.ownerUid is string &&
         data.ownerUid == request.auth.uid &&
         data.ownerUid.size() <= 128 &&
@@ -241,7 +285,8 @@ service cloud.firestore {
         incoming().diff(existing()).affectedKeys().hasOnly([
           'version', 'theme', 'darkMode', 'qrColorStyle',
           'profile', 'customDomain', 'seo', 'youtubeSync',
-          'links', 'socials', 'publicSocialStats', 'ownerUid', 'updatedAt'
+          'links', 'socials', 'publicSocialStats', 'security',
+          'ownerUid', 'updatedAt'
         ]);
       allow delete: if false;
     }
@@ -327,7 +372,26 @@ service cloud.firestore {
         incoming().diff(existing()).affectedKeys().hasOnly([
           'totalViews', 'qrScans', 'deviceBreakdown',
           'linkClicks', 'socialClicks', 'dailyHistory',
-          'connectedSocialIds', 'completedChecklistIds', 'updatedAt'
+          'connectedSocialIds', 'completedChecklistIds',
+          'studioAuth', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /owner_digest/{docId} {
+      allow get: if isValidId(docId) && isOwnerAdmin();
+      allow list: if false;
+      allow create: if isValidId(docId) &&
+        isOwnerAdmin() &&
+        isValidOwnerWeeklyDigest(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(docId) &&
+        isOwnerAdmin() &&
+        isValidOwnerWeeklyDigest(incoming()) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'schedule', 'currentDraft', 'history', 'updatedAt'
         ]);
       allow delete: if false;
     }

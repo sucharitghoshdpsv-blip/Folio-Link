@@ -1,11 +1,16 @@
-import { Cloud, ShieldCheck } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Cloud, RefreshCw, ShieldCheck } from 'lucide-react';
 import { ThemeTokens } from '../data/themes';
 import { WorkspaceTab } from '../types/portfolio';
+
+export type CloudSyncUiState = 'idle' | 'syncing' | 'synced' | 'error';
 
 interface TopBarProps {
   activeTab: WorkspaceTab;
   isOwner: boolean;
   isCloudSynced?: boolean;
+  cloudSyncState?: CloudSyncUiState;
+  cloudSyncError?: string;
+  onRetryCloudSync?: () => void;
   onSelectTab: (tab: WorkspaceTab) => void;
   onOpenAuthModal?: () => void;
   onLockOwner: () => void;
@@ -17,6 +22,9 @@ export function TopBar({
   activeTab,
   isOwner,
   isCloudSynced = false,
+  cloudSyncState = 'idle',
+  cloudSyncError = '',
+  onRetryCloudSync,
   onSelectTab,
   onOpenAuthModal,
   onLockOwner,
@@ -73,19 +81,53 @@ export function TopBar({
           })}
         </nav>
 
-        {/* Zone 3: Cloud Sync button (if not yet connected) + Lock Studio CTA */}
+        {/* Zone 3: Cloud Sync status / button + Lock Studio CTA */}
         {isOwner && (
           <div className="flex items-center gap-2 shrink-0">
-            {!isCloudSynced && onOpenAuthModal && (
-              <button
-                type="button"
-                onClick={onOpenAuthModal}
-                className={`inline-flex items-center gap-1.5 border px-3 py-2 text-xs font-medium whitespace-nowrap shrink-0 transition-opacity hover:opacity-90 ${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
-              >
-                <Cloud className={`h-3.5 w-3.5 ${palette.accentText}`} aria-hidden="true" />
-                <span className="hidden sm:inline">Connect Cloud Sync</span>
-                <span className="sm:hidden">Sync</span>
-              </button>
+            {isCloudSynced ? (
+              cloudSyncState === 'error' ? (
+                <button
+                  type="button"
+                  onClick={onRetryCloudSync}
+                  title={cloudSyncError || 'Cloud sync failed. Click to retry.'}
+                  className={`inline-flex items-center gap-1.5 border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-500 whitespace-nowrap shrink-0 transition-opacity hover:opacity-90 ${theme.radiusClass}`}
+                >
+                  <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span className="hidden sm:inline">Retry Cloud Sync</span>
+                  <span className="sm:hidden">Retry</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onRetryCloudSync}
+                  title="Changes automatically sync across all servers & devices"
+                  className={`inline-flex items-center gap-1.5 border px-2.5 py-2 text-xs font-medium whitespace-nowrap shrink-0 transition-opacity hover:opacity-90 ${palette.surfaceSubtle} ${palette.border} ${palette.textSecondary} ${theme.radiusClass}`}
+                >
+                  {cloudSyncState === 'syncing' ? (
+                    <>
+                      <RefreshCw className={`h-3.5 w-3.5 animate-spin ${palette.accentText}`} aria-hidden="true" />
+                      <span className="hidden sm:inline">Syncing...</span>
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle2 className={`h-3.5 w-3.5 ${palette.accentText}`} aria-hidden="true" />
+                      <span className="hidden sm:inline">Cloud Synced</span>
+                    </>
+                  )}
+                </button>
+              )
+            ) : (
+              onOpenAuthModal && (
+                <button
+                  type="button"
+                  onClick={onOpenAuthModal}
+                  className={`inline-flex items-center gap-1.5 border px-3 py-2 text-xs font-medium whitespace-nowrap shrink-0 transition-opacity hover:opacity-90 ${palette.surfaceSubtle} ${palette.border} ${palette.textPrimary} ${theme.radiusClass}`}
+                >
+                  <Cloud className={`h-3.5 w-3.5 ${palette.accentText}`} aria-hidden="true" />
+                  <span className="hidden sm:inline">Connect Cloud Sync</span>
+                  <span className="sm:hidden">Sync</span>
+                </button>
+              )
             )}
             <button
               type="button"

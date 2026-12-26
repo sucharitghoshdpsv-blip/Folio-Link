@@ -13,6 +13,7 @@ import {
   validateGalleryPhotoInput,
   validateWeeklyDigestScheduleInput,
 } from './galleryAndDigest.ts';
+import { sanitizeSafeAssetUrl } from './linkExtractor.ts';
 import { wrappedDelta, wrap } from '../../components/ui/polaroid-line-carousel.tsx';
 import type { PortfolioLink } from '../types/portfolio.ts';
 
@@ -178,12 +179,12 @@ test('sanitizeDigestDraft and email builders escape HTML and include unsubscribe
   assert.equal(plain.includes('javascript:alert'), false);
 });
 
-test('SEED_GALLERY_PHOTOS has 12 unique real photos and mergeMissingSeedGalleryPhotos removes stock images without duplicating', () => {
-  assert.equal(SEED_GALLERY_PHOTOS.length, 12);
+test('SEED_GALLERY_PHOTOS has 20 unique real photos and mergeMissingSeedGalleryPhotos removes stock images without duplicating', () => {
+  assert.equal(SEED_GALLERY_PHOTOS.length, 20);
   const uniqueIds = new Set(SEED_GALLERY_PHOTOS.map((p) => p.id));
   const uniqueUrls = new Set(SEED_GALLERY_PHOTOS.map((p) => p.imageUrl.toLowerCase()));
-  assert.equal(uniqueIds.size, 12);
-  assert.equal(uniqueUrls.size, 12);
+  assert.equal(uniqueIds.size, 20);
+  assert.equal(uniqueUrls.size, 20);
 
   const legacyWithStock = [
     ...SEED_GALLERY_PHOTOS.slice(0, 3).map((p, idx) =>
@@ -221,7 +222,7 @@ test('SEED_GALLERY_PHOTOS has 12 unique real photos and mergeMissingSeedGalleryP
     },
   ];
   const merged = mergeMissingSeedGalleryPhotos(legacyWithStock, SEED_GALLERY_PHOTOS);
-  assert.equal(merged.length, 12);
+  assert.equal(merged.length, 20);
   assert.equal(merged[1].likes, 99);
   assert.equal(merged.some((p) => p.id === 'photo-coco-portrait'), false);
   assert.equal(merged.some((p) => p.id === 'photo-coco-window'), false);
@@ -236,3 +237,18 @@ test('wrappedDelta and wrap keep looping polaroid positions continuous', () => {
   assert.equal(wrappedDelta(0, 15, 15), 0);
   assert.equal(wrappedDelta(1, 0, 15), 1);
 });
+
+test('sanitizeSafeAssetUrl accepts bounded raster data URLs and blocks SVG or oversized blobs', () => {
+  const safeJpeg = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/';
+  assert.equal(sanitizeSafeAssetUrl(safeJpeg), safeJpeg);
+
+  assert.equal(
+    sanitizeSafeAssetUrl('data:image/svg+xml;base64,PHN2Zz48L3N2Zz4='),
+    null,
+  );
+  assert.equal(
+    sanitizeSafeAssetUrl(`data:image/jpeg;base64,${'A'.repeat(300_500)}`),
+    null,
+  );
+});
+
