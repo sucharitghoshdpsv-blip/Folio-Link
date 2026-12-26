@@ -13,13 +13,21 @@ export interface ParsedYoutubeItem {
   isShort: boolean;
 }
 
+const XML_ENTITY_MAP: Record<string, string> = {
+  '&amp;': '&',
+  '&lt;': '<',
+  '&gt;': '>',
+  '&quot;': '"',
+  '&#39;': "'",
+  '&#x27;': "'",
+};
+
 function decodeXmlEntities(text: string): string {
   return text
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&#x27;/g, "'")
+    .replace(
+      /&(?:amp|lt|gt|quot|#39|#x27);/g,
+      (entity) => XML_ENTITY_MAP[entity] ?? entity,
+    )
     .trim();
 }
 

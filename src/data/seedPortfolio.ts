@@ -1,9 +1,9 @@
 import { DeviceViewport, ThemeId, type PortfolioState } from '../types/portfolio.ts';
 
-// SHA-256 hash of "2026" for private link lock demo verification
+// PBKDF2-HMAC-SHA256 (210,000 iterations) hash of "2026" for private link lock demo verification
 export const DEFAULT_DEMO_PASSCODE = '2026';
 export const DEFAULT_PASSCODE_HASH =
-  '158a323a7ba44870f23d96f1516dd70aa48e9a72db4ebb026b0a89e212a208ab';
+  '2fbab8093f44368942c249caf239d5aab139cb6409f9d96f158c14fe705a1b4e';
 
 export const SEED_PORTFOLIO_STATE: PortfolioState = {
   version: 3,

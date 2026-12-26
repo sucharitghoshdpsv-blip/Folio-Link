@@ -161,14 +161,22 @@ export function escapeHtml(input: string): string {
     .replace(/'/g, '&#39;');
 }
 
+const HTML_ENTITY_MAP: Record<string, string> = {
+  '&amp;': '&',
+  '&lt;': '<',
+  '&gt;': '>',
+  '&quot;': '"',
+  '&#39;': "'",
+  '&#x27;': "'",
+  '&nbsp;': ' ',
+};
+
 function decodeHtmlEntities(text: string): string {
   return text
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&#x27;/g, "'")
-    .replace(/&nbsp;/g, ' ')
+    .replace(
+      /&(?:amp|lt|gt|quot|#39|#x27|nbsp);/g,
+      (entity) => HTML_ENTITY_MAP[entity] ?? entity,
+    )
     .trim();
 }
 

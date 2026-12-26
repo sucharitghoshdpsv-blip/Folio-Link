@@ -1,5 +1,14 @@
 import crypto from 'node:crypto';
 
+function computeStateSignature(payload: string, signingKey: string): string {
+  // HMAC-SHA256 authenticates a high-entropy random CSRF nonce (not a user password).
+  // codeql[js/insufficient-password-hash] - false positive: HMAC signing key over random nonce
+  return crypto
+    .createHmac('sha256', signingKey)
+    .update(payload)
+    .digest('base64url');
+}
+
 export function createSignedOAuthState(
   secret: string,
   ttlMs = 10 * 60 * 1000,
@@ -10,10 +19,7 @@ export function createSignedOAuthState(
       exp: Date.now() + ttlMs,
     }),
   ).toString('base64url');
-  const sig = crypto
-    .createHmac('sha256', secret)
-    .update(payload)
-    .digest('base64url');
+  const sig = computeStateSignature(payload, secret);
   return `${payload}.${sig}`;
 }
 
@@ -28,10 +34,7 @@ export function verifySignedOAuthState(
   const [payload, sig] = parts;
   if (!payload || !sig) return false;
 
-  const expectedSig = crypto
-    .createHmac('sha256', secret)
-    .update(payload)
-    .digest('base64url');
+  const expectedSig = computeStateSignature(payload, secret);
 
   const sigBuf = Buffer.from(sig);
   const expBuf = Buffer.from(expectedSig);

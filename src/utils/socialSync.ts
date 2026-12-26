@@ -5,22 +5,31 @@ import type {
 } from '../types/portfolio.ts';
 import { formatShortDateLabel } from './youtubeFeed.ts';
 
+const HTML_ENTITY_MAP: Record<string, string> = {
+  '&amp;': '&',
+  '&lt;': '<',
+  '&gt;': '>',
+  '&quot;': '"',
+  '&apos;': "'",
+  '&bull;': '•',
+};
+
 function decodeHtmlText(input: string): string {
   return input
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
-      const cp = Number.parseInt(hex, 16);
-      return Number.isFinite(cp) ? String.fromCodePoint(cp) : _;
-    })
-    .replace(/&#(\d+);/g, (_, dec) => {
-      const cp = Number.parseInt(dec, 10);
-      return Number.isFinite(cp) ? String.fromCodePoint(cp) : _;
-    })
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&bull;/gi, '•')
+    .replace(
+      /&#x([0-9a-f]+);|&#(\d+);|&(?:amp|lt|gt|quot|apos|bull);/gi,
+      (match, hex: string | undefined, dec: string | undefined) => {
+        if (hex) {
+          const cp = Number.parseInt(hex, 16);
+          return Number.isFinite(cp) ? String.fromCodePoint(cp) : match;
+        }
+        if (dec) {
+          const cp = Number.parseInt(dec, 10);
+          return Number.isFinite(cp) ? String.fromCodePoint(cp) : match;
+        }
+        return HTML_ENTITY_MAP[match.toLowerCase()] ?? match;
+      },
+    )
     .trim();
 }
 
